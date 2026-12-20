@@ -383,7 +383,7 @@ def build_file(
     if corpora and not any(w > 0.0 for w in weights):
         raise MuseVocabMapError("at least one corpus weight must be positive")
     counts: Counter[int] = Counter()
-    count_stats: dict[str, int | str] = {"backend": "none", "files": 0, "bytes": 0, "roots": 0, "tokens": 0}
+    count_stats: dict[str, object] = {"backend": "none", "files": 0, "bytes": 0, "roots": 0, "tokens": 0}
     for corpus, weight in zip(corpora, weights):
         part, part_stats = count_corpus(
             tok_file, vocab, merges, [corpus], backend=backend,
@@ -398,7 +398,7 @@ def build_file(
             count_stats[key] = int(count_stats[key]) + int(part_stats[key])
     count_stats["tokens"] = sum(counts.values())
     if weights:
-        count_stats["weights"] = weights  # type: ignore[assignment]
+        count_stats["weights"] = weights
     ids = rank_muse_ids(id_to_token, vocab, merges, counts, static_n, ring_n)
     write_ids(out, ids)
     report: dict[str, object] = {
@@ -492,13 +492,20 @@ def self_test() -> int:
         truncated, trunc_stats = _read_corpus_texts([large], 32, 128)
         _check("oversized corpus files are truncated rather than skipped", len(truncated) == 1 and
                len(truncated[0]) == 32 and trunc_stats["bytes"] == 32, failed, passed)
-        unweighted, unweighted_report = build_file(tok_path, root / "unweighted.i32", [corpus], static_n=128, ring_n=128,
-                                                 backend="approx", vocab_size=0)
-        weighted, weighted_report = build_file(tok_path, root / "weighted.i32", [corpus], static_n=128, ring_n=128,
-                                               backend="approx", vocab_size=0, corpus_weights=[2.0])
+        corpus_xy = root / "corpus_xy"
+        corpus_qr = root / "corpus_qr"
+        corpus_xy.mkdir()
+        corpus_qr.mkdir()
+        (corpus_xy / "xy.txt").write_text("xy xy xy", encoding="utf-8")
+        (corpus_qr / "qr.txt").write_text("qr qr", encoding="utf-8")
+        unweighted, unweighted_report = build_file(tok_path, root / "unweighted.i32", [corpus_xy, corpus_qr],
+                                                 static_n=128, ring_n=128, backend="approx", vocab_size=0)
+        weighted, weighted_report = build_file(tok_path, root / "weighted.i32", [corpus_xy, corpus_qr],
+                                               static_n=128, ring_n=128, backend="approx", vocab_size=0,
+                                               corpus_weights=[1.0, 3.0])
         _check("corpus weights scale counted frequency deterministically",
-               weighted_report["counting"]["tokens"] == 2 * unweighted_report["counting"]["tokens"] and
-               weighted == unweighted, failed, passed)
+               weighted_report["counting"]["tokens"] == 6 + unweighted_report["counting"]["tokens"] and
+               unweighted.index(10) < unweighted.index(21) and weighted.index(21) < weighted.index(10), failed, passed)
         try:
             build_file(tok_path, root / "badweights.i32", [corpus], static_n=128, ring_n=128,
                        backend="approx", vocab_size=0, corpus_weights=[1.0, 2.0])
