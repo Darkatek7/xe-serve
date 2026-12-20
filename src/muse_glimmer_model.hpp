@@ -163,6 +163,12 @@ public:
     bool has_dflash() const;
     int dflash_max_k() const;
     int dflash_block_size() const;
+    int dflash_num_taps() const;
+    std::vector<int> dflash_target_layer_ids() const;
+    // Copies row0..row0+n_rows-1 from the most recent target forward as BF16
+    // tap-major [n_rows][n_taps][hidden]. Fail-closed unless this stage owns DFlash.
+    void read_dflash_tap_rows(int row0, int n_rows, uint16_t* dst);
+    void read_last_topk_row(int row, MuseGlimmerTopKRow& out) const;
     void dflash_reset();
     void dflash_ingest_last(int pos0, int n_rows, int row_offset = 0);
     void dflash_ingest_host_taps(int pos0, int n_rows,
@@ -271,6 +277,10 @@ public:
     // DFlash-2 speculative helpers
     bool has_dflash() const;
     int dflash_max_k() const;
+    int dflash_num_taps() const;
+    std::vector<int> dflash_target_layer_ids() const;
+    void read_dflash_tap_rows(int row0, int n_rows, uint16_t* dst);
+    void read_last_topk_row(int row, MuseGlimmerTopKRow& out) const;
     void dflash_ingest_committed(int pos0, int n_rows, int row_offset = 0);
     int dflash_propose(int anchor_tok, int anchor_pos, int k, std::vector<int32_t>& out_drafts,
                        const SamplingParams* sp = nullptr, Sampler* sampler = nullptr,
@@ -303,6 +313,9 @@ public:
     bool tp2() const { return tp_mode_; }
     std::string describe() const;
     std::string dflash_stats() const;
+    // Test/tracing hook invoked after each single-GPU prefill chunk, while that chunk's
+    // target taps are still the most recent forward rows. Not used by production serving.
+    void set_prefill_tap_observer(std::function<void(int pos0, int n_rows)> fn) { prefill_tap_observer_ = std::move(fn); }
 
 private:
     void tp_parallel(std::function<void()> rank0_job, std::function<void()> rank1_job);
@@ -325,6 +338,7 @@ private:
     std::unique_ptr<MuseGlimmerTpWorkers> tp_workers_;
     std::unique_ptr<MuseGlimmerPpWorkers> pp_workers_;
     std::vector<std::pair<int, std::vector<uint16_t>>> last_pp_taps_;
+    std::function<void(int pos0, int n_rows)> prefill_tap_observer_;
 };
 
 } // namespace xe2

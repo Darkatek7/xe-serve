@@ -3296,6 +3296,37 @@ void MuseGlimmerModel::reset_kv() {
 bool MuseGlimmerModel::has_dflash() const { return impl_->df.loaded; }
 int MuseGlimmerModel::dflash_max_k() const { return impl_->df.loaded ? (impl_->df.cfg.block_size - 1) : 0; }
 int MuseGlimmerModel::dflash_block_size() const { return impl_->df.loaded ? impl_->df.cfg.block_size : 0; }
+int MuseGlimmerModel::dflash_num_taps() const { return impl_->df.loaded ? impl_->n_taps : 0; }
+std::vector<int> MuseGlimmerModel::dflash_target_layer_ids() const {
+    if (!impl_->df.loaded) return {};
+    return impl_->df.cfg.target_layer_ids;
+}
+void MuseGlimmerModel::read_dflash_tap_rows(int row0, int n_rows, uint16_t* dst) {
+    auto& d = *impl_;
+    if (!d.df.loaded || row0 < 0 || n_rows <= 0 || row0 + n_rows > d.df.last_tap_rows || !dst)
+        throw std::invalid_argument("invalid DFlash target tap row read");
+    const int D = d.df.cfg.hidden_size;
+    const size_t row_b = (size_t)D * sizeof(uint16_t);
+    L0Runtime::DmaUnwindGuard guard(*rt_);
+    for (int r = 0; r < n_rows; ++r) {
+        for (int t = 0; t < d.n_taps; ++t) {
+            const auto* src = static_cast<const uint8_t*>(d.df.d_taps[(size_t)t]) + (size_t)(row0 + r) * row_b;
+            rt_->d2h(dst + ((size_t)r * (size_t)d.n_taps + (size_t)t) * (size_t)D, src, row_b);
+        }
+    }
+    rt_->sync();
+}
+void MuseGlimmerModel::read_last_topk_row(int row, MuseGlimmerTopKRow& out) const {
+    const auto& d = *impl_;
+    if (row < 0 || row >= kMaxVerify || !d.h_top64_ids || !d.h_top64_vals)
+        throw std::invalid_argument("invalid Muse top-64 row read");
+    out = MuseGlimmerTopKRow{};
+    out.count = MuseGlimmerTopKRow::kShardK;
+    for (int i = 0; i < MuseGlimmerTopKRow::kShardK; ++i) {
+        out.idx[(size_t)i] = d.h_top64_ids[(size_t)row * MuseGlimmerTopKRow::kShardK + (size_t)i] + d.v_off;
+        out.val[(size_t)i] = d.h_top64_vals[(size_t)row * MuseGlimmerTopKRow::kShardK + (size_t)i];
+    }
+}
 void MuseGlimmerModel::dflash_reset() {
     if (impl_->slots > 1) throw std::logic_error("single-slot operation unavailable on batch model");
     impl_->df.ctx_pos = 0;
@@ -3956,6 +3987,7 @@ int MuseGlimmerPipeline::prefill_from(const std::vector<int32_t>& prompt, int st
             for (auto& rt : runtimes_) if (rt) rt->sync();
             return -1;
         }
+        if (prefill_tap_observer_) prefill_tap_observer_(p, n);
         if (capture_dflash && has_dflash()) {
             // Only the trailing sliding_window tokens of a long prompt need to be ingested into DFlash-2's SWA-2048 context!
             const int df_win = stages_.back()->has_dflash() ? config().sliding_window : 0;
@@ -4010,6 +4042,23 @@ bool MuseGlimmerPipeline::has_dflash() const {
 
 int MuseGlimmerPipeline::dflash_max_k() const {
     return tp_mode_ ? stages_[0]->dflash_max_k() : stages_.back()->dflash_max_k();
+}
+
+int MuseGlimmerPipeline::dflash_num_taps() const {
+    if (tp_mode_ || num_stages() != 1) throw std::logic_error("EATS64 Muse tap reads require one GPU");
+    return stages_.back()->dflash_num_taps();
+}
+std::vector<int> MuseGlimmerPipeline::dflash_target_layer_ids() const {
+    if (tp_mode_ || num_stages() != 1) throw std::logic_error("EATS64 Muse tap reads require one GPU");
+    return stages_.back()->dflash_target_layer_ids();
+}
+void MuseGlimmerPipeline::read_dflash_tap_rows(int row0, int n_rows, uint16_t* dst) {
+    if (tp_mode_ || num_stages() != 1) throw std::logic_error("EATS64 Muse tap reads require one GPU");
+    stages_.back()->read_dflash_tap_rows(row0, n_rows, dst);
+}
+void MuseGlimmerPipeline::read_last_topk_row(int row, MuseGlimmerTopKRow& out) const {
+    if (tp_mode_ || num_stages() != 1) throw std::logic_error("EATS64 Muse tap reads require one GPU");
+    stages_.back()->read_last_topk_row(row, out);
 }
 
 void MuseGlimmerPipeline::dflash_ingest_committed(int pos0, int n_rows, int row_offset) {

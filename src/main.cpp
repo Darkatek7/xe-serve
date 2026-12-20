@@ -60,6 +60,7 @@
 #include "glm5_next_engine.hpp"
 #include "nemochonk_model.hpp"
 #include "nemochonk_vision.hpp"
+#include "eats64_dump.hpp"
 #include "muse_glimmer_model.hpp"
 #include "muse_batch.hpp"
 #include "muse_glimmer_vision.hpp"
@@ -101,6 +102,7 @@
 #include <iomanip>
 #include <memory>
 #include <mutex>
+#include <numeric>
 #include <limits>
 #include <thread>
 #include <set>
@@ -8113,7 +8115,8 @@ static int run_muse_glimmer_session(xe2::MuseGlimmerPipeline& pipe,
                                     MuseLineageCache* prefix_cache = nullptr,
                                     int system_prefix_tokens = 0,
                                     int think_open_id = -1,
-                                    const xe2::MuseGlimmerVisionContext* vision = nullptr) {
+                                    const xe2::MuseGlimmerVisionContext* vision = nullptr,
+                                    xe2::Eats64Dump* eats64 = nullptr) {
     auto is_eos = [&](int tid) { return eos_ids.count(tid) > 0; };
     const int vocab = pipe.config().vocab_size;
     const int max_seq = pipe.max_seq_len();
@@ -8130,14 +8133,46 @@ static int run_muse_glimmer_session(xe2::MuseGlimmerPipeline& pipe,
         pipe.reset();
     }
     const bool do_sample = sp.needs_cpu_selection() || io.structured != nullptr;
+    const bool tracing = (eats64 != nullptr);
+    if (tracing) {
+        if (!pipe.has_dflash() || pipe.num_stages() != 1 || pipe.tp2() || pipe.dflash_num_taps() <= 0)
+            throw std::runtime_error("Fail-closed: --dump-eats64 requires a one-GPU Muse pipeline with DFlash target taps");
+        if (prefix_cache || has_vision || system_prefix_tokens != 0)
+            throw std::runtime_error("Fail-closed: --dump-eats64 requires full uncached text prompt context from position zero");
+        if (!do_sample || io.structured || io.thinking_budget)
+            throw std::runtime_error("Fail-closed: --dump-eats64 requires ordinary sampled generation");
+    }
     const bool want_logits = do_sample || !dump_logits_path.empty();
-    const bool spec_on = (dflash_k > 0) && pipe.has_dflash() &&
+    const bool spec_on = !tracing && (dflash_k > 0) && pipe.has_dflash() &&
                          !io.structured && !io.thinking_budget &&
                          !sp.reports_logprobs() && !sp.has_penalties() &&
                          sp.suppressed_token_id < 0;
 
     xe2::Sampler sampler(sp, prompt);
     std::vector<float> logits;
+    std::vector<uint16_t> final_prompt_taps;
+    if (tracing) {
+        const int tap_elems = pipe.dflash_num_taps() * pipe.config().hidden_size;
+        final_prompt_taps.resize((size_t)tap_elems);
+        pipe.set_prefill_tap_observer([&](int pos0, int n_rows) {
+            const int end = pos0 + n_rows;
+            const int context_end = std::min(end, n_prompt - 1);
+            if (context_end > pos0) {
+                const int nr = context_end - pos0;
+                std::vector<uint16_t> taps((size_t)nr * (size_t)tap_elems);
+                pipe.read_dflash_tap_rows(0, nr, taps.data());
+                for (int r = 0; r < nr; ++r) {
+                    const int pos = pos0 + r;
+                    eats64->add_context_row(0, (uint32_t)pos, (uint32_t)n_prompt,
+                                            (uint32_t)prompt[(size_t)pos], (uint32_t)prompt[(size_t)pos + 1],
+                                            taps.data() + (size_t)r * (size_t)tap_elems, sp.seed);
+                }
+            }
+            if (end == n_prompt) {
+                pipe.read_dflash_tap_rows(n_rows - 1, 1, final_prompt_taps.data());
+            }
+        });
+    }
     auto t0 = std::chrono::steady_clock::now();
 
     int cached_tokens = 0;
@@ -8212,6 +8247,23 @@ static int run_muse_glimmer_session(xe2::MuseGlimmerPipeline& pipe,
         return do_sample ? xe2::sample_structured_target(sampler, logits.data(), vocab, sp, io.structured, eos_ids)
                          : tok;
     });
+    if (tracing) {
+        std::vector<int> ord((size_t)vocab);
+        std::iota(ord.begin(), ord.end(), 0);
+        std::partial_sort(ord.begin(), ord.begin() + xe2::Eats64Dump::kTopK, ord.end(), [&](int a, int b) {
+            return (logits[(size_t)a] != logits[(size_t)b]) ? (logits[(size_t)a] > logits[(size_t)b]) : (a < b);
+        });
+        std::array<float, xe2::Eats64Dump::kTopK> vals{};
+        std::array<int, xe2::Eats64Dump::kTopK> ids{};
+        for (int i = 0; i < xe2::Eats64Dump::kTopK; ++i) {
+            ids[(size_t)i] = ord[(size_t)i];
+            vals[(size_t)i] = logits[(size_t)ids[(size_t)i]];
+        }
+        eats64->add_row(0, (uint32_t)(n_prompt - 1), (uint32_t)n_prompt,
+                        (uint32_t)prompt.back(), vals.data(), ids.data(), sp,
+                        final_prompt_taps.data(), sp.seed);
+        eats64->set_last_target((uint32_t)tok);
+    }
     const double prefill_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     if (!dump_logits_path.empty()) {
         std::ofstream ofs(dump_logits_path, std::ios::binary);
@@ -8297,7 +8349,14 @@ static int run_muse_glimmer_session(xe2::MuseGlimmerPipeline& pipe,
                 pipe.forward_topk({(int32_t)tok}, pos, false, tk_rows);
                 kv_tokens.push_back(prev);
                 if (!tk_rows.empty() && topk_row_is_exact(tk_rows[0])) {
+                    if (tracing) {
+                        std::vector<uint16_t> taps((size_t)pipe.dflash_num_taps() * (size_t)pipe.config().hidden_size);
+                        pipe.read_dflash_tap_rows(0, 1, taps.data());
+                        eats64->add_row(0, (uint32_t)pos, (uint32_t)n_prompt, (uint32_t)prev,
+                                        tk_rows[0].val, tk_rows[0].idx, sp, taps.data(), sp.seed);
+                    }
                     tok = sampler.sample_from_topk(tk_rows[0].val, tk_rows[0].idx, tk_rows[0].count, sp);
+                    if (tracing) eats64->set_last_target((uint32_t)tok);
                 } else {
                     pipe.read_last_logits_row(0, logits);
                     tok = sampler.sample_one(logits.data(), vocab, sp);
@@ -8316,6 +8375,7 @@ static int run_muse_glimmer_session(xe2::MuseGlimmerPipeline& pipe,
             emit_token_if_cb(io, tok, hit_eos, is_eos(tok), stop_on_eos, sampler.logprobs(sp));
         }
     }
+    if (tracing) eats64->write();
     if (prefix_cache && prefix_cache->enabled() && !io.should_abort()) {
         prefix_cache->set_live(std::move(kv_tokens), spec_on);
         cache_committed = true;
@@ -9051,6 +9111,7 @@ static void print_usage() {
         "           [--dspark N (Inkling-2 1..7; DeepSeek-V4.1 0..15)] [--suffix-draft 1..15] [--prefill-chunk N (DeepSeek-V4.1 up to 49152; GLM-5.3 up to 32768; Qwen4 MoE up to 8192; Qwen3.5 hybrid & Gemma-4 E4B up to 4096; Gemma-4 & Llama EXL3 up to 2048; default auto)] [--int8-lm-head] [--bf16-hc] [--bf16-head] [--mtp-k 0..7] [--mtp-model <dir>] [--mtp-weights <file_or_dir>] [--lora <adapter_dir>] [--lora-scale <float>] [--no-mtp] [--vram-cap <GiB>] [--vram-reserve-mb N] [--moe-cache-slots <N|auto|off>] [--moe-cache-policy global|per-layer|rrip] [--moe-host-gb <GiB|auto>] [--moe-cpu-cold auto|on|off] [--moe-kv-lend 0|1] [--moe-hot-profile <path>] [--prefix-cache-mb N] [--prefix-cache-nvme-dir <dir>] [--prefix-cache-nvme-gb N] [--prefix-cache-system-map 0..256] [--no-prefix-cache] [--no-update-check]\n           [--reasoning-effort off|low|high|xhigh] [--thinking-token-budget <N>] [--thinking-budget-message <text|default|none>] [--no-think]\n"
         "           [--chat <text> [--system <text>] | --prompt <text> | --prompt-ids <csv> | --prompt-file <path>]\n"
         "           [--max-tokens 128] [--greedy | --temp T --top-p P --top-k K --seed S]\n"
+        "           [--dump-eats64 <shard.eats64> (Muse Glimmer single-GPU CLI observer; requires --dflash and exact sampled top-k 1..64)]\n"
         "           [--min-p P] [--presence-penalty P] [--frequency-penalty P] [--repetition-penalty P]\n"
         "           [--penalty-last-n N (default 64; 0 = entire response; applies to presence and frequency penalties)]\n"
         "           [--repetition-guard | --no-repetition-guard] [--repetition-guard-window N (>= 16)]\n"
@@ -9559,6 +9620,7 @@ static int run_main(int argc, char** original_argv) {
     std::string chat_text;
     std::string system_text;
     std::string dump_logits_path;
+    std::string dump_eats64_path;
     std::string eval_seq_in;
     std::string eval_seq_out;
     std::string eval_prefill_in;
@@ -9862,6 +9924,7 @@ static int run_main(int argc, char** original_argv) {
         else if (a == "--dspark") { dspark_k = parse_int(a, next_val(a, i)); dspark_set = true; }
         else if (a == "--dflash2") dflash2_dir = next_val(a, i);
         else if (a == "--dflash2-lmhead") dflash2_lmhead_path = next_val(a, i);
+        else if (a == "--dump-eats64") dump_eats64_path = next_val(a, i);
         else if (a == "--dflash" || a == "--dflash-model") {
             want_dflash = true;
             if (i + 1 < argc && argv[i + 1][0] != '-') dflash_dir = argv[++i];
@@ -10298,6 +10361,20 @@ static int run_main(int argc, char** original_argv) {
     const bool glm5_type = (model_type == "glm5_next" || model_type == "glm5_next_text");
     const bool nemochonk_type = (model_type == "nemochonk");
     const bool muse_glimmer_type = (model_type == "muse_glimmer" || model_type == "muse_glimmer_text");
+    if (!dump_eats64_path.empty()) {
+        if (!muse_glimmer_type)
+            throw std::runtime_error("Fail-closed: --dump-eats64 is implemented for muse_glimmer only (got model_type=" + model_type + ")");
+        if (serve_mode || repl_mode)
+            throw std::runtime_error("Fail-closed: --dump-eats64 is a single-request CLI observer mode; serve/repl are not supported");
+        if (!want_dflash || dflash_dir.empty())
+            throw std::runtime_error("Fail-closed: --dump-eats64 requires --dflash <assistant-dir> so target_layer_ids define the tap contract");
+        if (tp_size != 1 || pp_auto || (pp_set && pp_size != 1) || max_concurrent != 1)
+            throw std::runtime_error("Fail-closed: --dump-eats64 requires one Muse GPU slot: no --tp/--pp/--max-concurrent batching");
+        if (!dump_logits_path.empty() || !cli_image_paths.empty() || !verify_vision_ref.empty())
+            throw std::runtime_error("Fail-closed: --dump-eats64 cannot combine with --dump-logits, --image, or --verify-vision");
+        if (!eval_seq_in.empty() || !eval_prefill_in.empty())
+            throw std::runtime_error("Fail-closed: --dump-eats64 cannot combine with eval modes");
+    }
     // XE_GLM5_EP: GLM-5.3's env alias for --ep (XE_DSV41_EP still accepted; --ep flag wins over both).
     if (glm5_type && ep_arg.empty()) {
         const char* ge = std::getenv("XE_GLM5_EP");
@@ -11052,6 +11129,11 @@ static int run_main(int argc, char** original_argv) {
     if (sp.temperature < 0.0f) throw std::runtime_error("--temp must be >= 0");
     if (sp.top_p <= 0.0f || sp.top_p > 1.0f) throw std::runtime_error("--top-p must be in (0, 1]");
     if (sp.top_k < 0) throw std::runtime_error("--top-k must be >= 0");
+    if (!dump_eats64_path.empty() &&
+        (sp.has_penalties() || sp.reports_logprobs() || sp.suppressed_token_id >= 0 || sp.temperature <= 0.0f ||
+         sp.top_k <= 0 || sp.top_k > xe2::MuseGlimmerTopKRow::kShardK)) {
+        throw std::runtime_error("Fail-closed: --dump-eats64 requires exact unpenalized GPU Top-64 sampling (temp>0, 1<=top_k<=64, no penalties/logprobs)");
+    }
     if (!dflash_dir.empty() && xe2::dflash_sampled_needs_topk64(model_type, sp.temperature, sp.has_penalties(), sp.top_k)) {
         throw std::runtime_error("--dflash with sampled decoding (temperature " + std::to_string(sp.temperature) +
                                  ") needs --top-k 1..64 (got " + std::to_string(sp.top_k) +
@@ -11879,6 +11961,13 @@ static int run_main(int argc, char** original_argv) {
         xe2::MuseGlimmerPipeline pipe(model_dir, po);
         const int eff_dflash_k = pipe.has_dflash() ? std::min(dflash_k, pipe.dflash_max_k()) : 0;
         std::printf("[muse_glimmer] %s | dflash_k=%d\n", pipe.describe().c_str(), eff_dflash_k);
+        std::unique_ptr<xe2::Eats64Dump> eats64;
+        if (!dump_eats64_path.empty()) {
+            if (pipe.num_stages() != 1 || pipe.tp2() || pipe.dflash_num_taps() <= 0)
+                throw std::runtime_error("Fail-closed: --dump-eats64 requires a one-GPU Muse pipeline with DFlash target taps");
+            eats64 = std::make_unique<xe2::Eats64Dump>(dump_eats64_path, pipe.config().vocab_size,
+                                                       pipe.config().hidden_size, pipe.dflash_target_layer_ids(), 0);
+        }
         if (!vision_path.empty()) {
             throw std::runtime_error("Fail-closed: muse_glimmer loads embedded vision weights from --model; separate --vision <path> is not supported");
         }
@@ -11993,7 +12082,7 @@ static int run_main(int argc, char** original_argv) {
                                          req.stop_on_eos, eos_ids, req.sampling, "", io,
                                          (!has_vis && mg_pc.enabled()) ? &mg_pc : nullptr,
                                          req.system_prefix_tokens, mg_think_open,
-                                         has_vis ? &req_vctx : nullptr);
+                                         has_vis ? &req_vctx : nullptr, eats64.get());
                 return st;
             });
         }
@@ -12038,7 +12127,7 @@ static int run_main(int argc, char** original_argv) {
         SessionIO io = make_cli_io(dec);
         int rc = run_muse_glimmer_session(pipe, prompt, max_tokens, eff_dflash_k, prefill_chunk, stop_on_eos, eos_ids, sp,
                                           dump_logits_path, io, nullptr, 0, -1,
-                                          cli_vctx.active() ? &cli_vctx : nullptr);
+                                          cli_vctx.active() ? &cli_vctx : nullptr, eats64.get());
         finish_cli_io(dec);
         return rc;
     }
