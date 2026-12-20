@@ -48,6 +48,13 @@ public:
     Qwen4NgramFormat flat_format() const { return flat.format; }
     bool uses_int4_had128() const { return !exl3_active && flat.format == Qwen4NgramFormat::INT4_HAD128_ROW128; }
 
+    uint64_t table_bytes() const { return exl3_active ? exl3.table_bytes() : flat.table_bytes(); }
+    const std::string& residency_mode_label() const {
+        static const std::string exl3_label = "exl3-mmap";
+        return exl3_active ? exl3_label : flat.residency_mode_label();
+    }
+    size_t cache_bytes() const { return exl3_active ? 0 : flat.cache_bytes(); }
+
     uint32_t num_heads() const { return exl3_active ? exl3.num_heads : flat.num_heads; }
     uint32_t heads_per_ngram() const { return exl3_active ? exl3.heads_per_ngram : flat.heads_per_ngram; }
     uint32_t head_dim() const { return exl3_active ? (uint32_t)exl3.row_dim() : flat.head_dim; }

@@ -138,6 +138,8 @@ public:
 
     int row_dim() const { return row_dim_; }
     int k_bits() const { return K_; }
+    size_t row_bytes() const { return row_bytes_; }
+    uint64_t table_bytes() const { return num_rows * (uint64_t)row_bytes_; }
 
 private:
     struct RowSpan {
