@@ -246,6 +246,25 @@ def functional_special_ids(vocab: dict[str, int]) -> list[int]:
     return [vocab[name] for name in _FUNCTIONAL_SPECIALS if name in vocab]
 
 
+# Muse chat traffic exercises a small set of protocol and Markdown-format pieces
+# whose sparse corpus frequency understates their importance in interactive use.
+# Keep this list deliberately small and generic: it is not tied to any benchmark
+# prompt or generated output.
+_MUSE_PROTOCOL_FORMAT_TOKENS = (
+    "```",
+    "cpp",
+    "python",
+    "bash",
+    "###",
+    "=user",
+    "=self",
+)
+
+
+def functional_format_ids(vocab: dict[str, int]) -> list[int]:
+    return [vocab[name] for name in _MUSE_PROTOCOL_FORMAT_TOKENS if name in vocab]
+
+
 def rank_muse_ids(
     id_to_token: list[str],
     vocab: dict[str, int],
@@ -256,9 +275,10 @@ def rank_muse_ids(
 ) -> list[int]:
     """Return exactly ``static_n + ring_n`` unique ids, hottest first.
 
-    Frequency is the primary ordering. Unobserved tokens can never outrank any
-    observed token; among themselves ASCII coding/English/punctuation pieces come
-    before multilingual byte fragments, both in stable BPE-merge order.
+    Frequency is the primary ordering after a small fixed set of Muse control and
+    Markdown-format tokens. Among the remaining unobserved tokens, ASCII
+    coding/English/punctuation pieces come before multilingual byte fragments,
+    both in stable BPE-merge order.
     """
     vocab_size = len(id_to_token)
     if static_n <= 0 or ring_n < 0 or (static_n % 128) or (ring_n % 128):
@@ -281,6 +301,8 @@ def rank_muse_ids(
             head.append(tid)
 
     for tid in functional_special_ids(vocab):
+        push(tid)
+    for tid in functional_format_ids(vocab):
         push(tid)
 
     all_ids = set(range(vocab_size))
@@ -355,6 +377,7 @@ def build_file(
         "static_n": static_n,
         "ring_n": ring_n,
         "total_ids": len(ids),
+        "functional_format_tokens": list(_MUSE_PROTOCOL_FORMAT_TOKENS),
         "sha256_input_note": "sha256 depends on tokenizer, corpus content, and backend",
         "counting": count_stats,
         "coverage": coverage_report(ids, counts, static_n),
@@ -385,6 +408,7 @@ def self_test() -> int:
         "a": 0, "b": 1, "c": 2, space: 3, "ab": 4, ".": 5, "<|begin_of_text|>": 6,
         "x": 7, "y": 8, "z": 9, "xy": 10, "q": 11, "w": 12, "e": 13, "r": 14, "t": 15,
         newline: 16, "def": 17, "the": 18, "á": 19, "abx": 20, "qr": 21, "zz": 22, "9": 23,
+        "```": 24,
     }
     merges = [("a", "b"), ("x", "y"), ("q", "r"), (space, "t"), ("d", "e"), ("z", "z")]
     # Pad the synthetic byte-level vocab to 256 rows so the production 128-row
@@ -399,6 +423,7 @@ def self_test() -> int:
     ids = rank_muse_ids(id_to_token, vocab, merges, counts, 128, 128)
     _check("default-shaped synthetic map has exact length", len(ids) == 256 and len(set(ids)) == 256, failed, passed)
     _check("functional BOS special is first", ids[0] == 6, failed, passed)
+    _check("generic Markdown fence is functionally prioritized", ids[1] == 24, failed, passed)
     _check("corpus frequency beats unobserved ascii", ids.index(10) < ids.index(4), failed, passed)
     _check("higher corpus count comes before lower count", ids.index(10) < ids.index(17) < ids.index(5), failed, passed)
     _check("observed punctuation beats unobserved ascii fallback", ids.index(5) < ids.index(3), failed, passed)
