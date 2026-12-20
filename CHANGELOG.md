@@ -13,6 +13,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - **Hardware-coverage detection & opt-in Hugging Face auth in `xe-serve bench` (`src/xecores_bench.{hpp,cpp}`, `tests/test_xecores_bench_cpu.cpp`):** queries `xecores.com/api/v1/results` before running (`--check-coverage` default ON, offline-safe) to detect uncovered `(model, gpu_count x gpu_model)` rigs and prompt for submission, and adds opt-in `--hf-auth` / `--hf-token` (passed strictly via `X-HF-Token` header on `--submit`, never persisted to JSON or logs).
 - **Image & Video Generation ADR (`docs/adr/ADR-008-media-generation-image-video.md`) & streamlined README/Discord onboarding (`README.md`, `docs/CLI-REFERENCE.md`):** documents the phased integration of `@Danmoreng/xe-imagen` (Ideogram 4.6 Dev, FLUX.3 Image Klein, Anima Turbo 1.2B) and future video generation under a unified `MediaResidencyManager`, and elevates Discord + everyday commands in `README.md`.
 
+### Fixed
+- **Anthropic Messages prompt caching (`src/anthropic_api.hpp`, `src/http_server.cpp`, `src/main.cpp`):** honor `cache_control` on tool definitions, retain up to four ordered breakpoints while pinning the engine split to breakpoint #0 across agentic turns, and report explicit cache reads / cache writes in streaming and non-streaming usage instead of hardcoded zeroes.
+
 ---
 
 ## [0.18.0] - 2026-12-20
