@@ -8595,7 +8595,8 @@ void Qwen4Engine::init_moe_cache() {
                     return static_cast<uint8_t*>(want_cpu_cold ? l0_.alloc_host_cached(n, 4096) : l0_.alloc_host(n, 4096));
                 },
                 probe0.data(), 8, std::getenv("XE_MOE_IO_MODE"),
-                alloc_imported, free_imported, std::move(sub_off));
+                alloc_imported, free_imported, std::move(sub_off),
+                /*avoid_direct_to_gpu_host=*/true);
             if (moe_tier_->slot_bytes() != slot_bytes) throw std::logic_error("init_moe_cache: EXL3 slot_bytes mismatch");
             moe_pinned_bytes_ += (uint64_t)(host_slots + ring_slots) * slot_bytes;
         }
@@ -8640,7 +8641,8 @@ void Qwen4Engine::init_moe_cache() {
                     return static_cast<uint8_t*>(want_cpu_cold ? l0_.alloc_host_cached(n, 4096) : l0_.alloc_host(n, 4096));
                 },
                 st.get(plan[0][0].name).data, 8, std::getenv("XE_MOE_IO_MODE"),
-                alloc_imported, free_imported);
+                alloc_imported, free_imported, std::vector<std::vector<size_t>>{},
+                /*avoid_direct_to_gpu_host=*/true);
             if (moe_tier_->slot_bytes() != slot_bytes) throw std::logic_error("init_moe_cache: slot_bytes mismatch");
             moe_pinned_bytes_ += (uint64_t)(host_slots + ring_slots) * slot_bytes;
         }
@@ -8656,6 +8658,13 @@ void Qwen4Engine::init_moe_cache() {
         std::fprintf(stderr, "[moe-cache] no copy-only engine on this device: expert uploads run on the compute list (no overlap)\n");
     }
     moe_route_overlap_ = q4_moe_route_parse_switch("XE_MOE_ROUTE_OVERLAP", std::getenv("XE_MOE_ROUTE_OVERLAP"), true);
+    const bool moe_bcs1_req = moe_bcs1_parse_switch(std::getenv("XE_MOE_BCS1"));
+    const MoeBcsRouteIn bcs_in{moe_bcs1_req, l0_.has_copy_engine(), l0_.has_dual_copy_engine()};
+    moe_bcs1_ = moe_use_bcs1(bcs_in);
+    if (moe_bcs1_req) {
+        std::fprintf(stderr, "[moe-cache] XE_MOE_BCS1=1: cold-expert H2D routed to %s\n",
+                     moe_copy_engine_name(moe_select_copy_engine(bcs_in)));
+    }
 
     // 5. Pinned staging + slot-id buffer. Decode uses P <= 64 pairs; prefill plans a whole chunk (EXL3 prefill also uses d_slot_ids_).
     const int P_max = max_batch_ * cfg_.top_k;
@@ -9189,7 +9198,10 @@ void Qwen4Engine::moe_cache_issue_one_load(MoeClass& mc, const MoeLoad& ld, size
         void* dst = static_cast<uint8_t*>(ct.dev) + (size_t)ld.slot * ct.per_expert;
         const void* src = src_tbl ? src_tbl[load_idx * T + t] : moe_host_[mc.layers[local]][t] + (size_t)e * ct.per_expert;
         ze_event_handle_t sig = (t + 1 == T) ? signal : nullptr;
-        if (via_bcs) l0_.h2d_bcs(dst, src, ct.per_expert, sig);
+        if (via_bcs) {
+            if (moe_bcs1_) l0_.h2d_bcs2(dst, src, ct.per_expert, sig);
+            else l0_.h2d_bcs(dst, src, ct.per_expert, sig);
+        }
         else l0_.h2d(dst, src, ct.per_expert);
         moe_stats_.bytes_h2d += ct.per_expert;
         ++moe_stats_.copy_cmds;
@@ -9267,7 +9279,10 @@ void Qwen4Engine::moe_cache_stage_prefill_wave(MoeClass& mc, int layer, const st
                                                int last_ring_wave[2]) {
     if (loads.empty()) return;
     if (!moe_tier_) {
-        if (via_bcs && fence >= 0) l0_.bcs_wait(moe_ev_done(l0_, fence));
+        if (via_bcs && fence >= 0) {
+            if (moe_bcs1_) l0_.bcs2_wait(moe_ev_done(l0_, fence));
+            else l0_.bcs_wait(moe_ev_done(l0_, fence));
+        }
         moe_cache_issue_loads(mc, loads, via_bcs, true, via_bcs ? moe_ev_load(l0_, wave_idx) : nullptr, nullptr);
         return;
     }
@@ -9296,7 +9311,10 @@ void Qwen4Engine::moe_cache_stage_prefill_wave(MoeClass& mc, int layer, const st
         return;
     }
 
-    if (fence >= 0) l0_.bcs_wait(moe_ev_done(l0_, fence));
+    if (fence >= 0) {
+        if (moe_bcs1_) l0_.bcs2_wait(moe_ev_done(l0_, fence));
+        else l0_.bcs_wait(moe_ev_done(l0_, fence));
+    }
     std::vector<int> hits, t3s;
     for (int i = 0; i < (int)loads.size(); ++i) (moe_io_plan_.ready[(size_t)i] ? hits : t3s).push_back(i);
     for (size_t h = 0; h < hits.size(); ++h) {

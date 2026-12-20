@@ -91,6 +91,7 @@ SUITES = [
     cpp("test_kv_pool_admission_cpu"),
     cpp("test_m16_single_pass_cpu"),
     cpp("test_manifold_kv_cpu"),
+    cpp("test_moe_bcs1_cpu", opt=["-O3", "-Wall", "-Wextra", "-Werror"], flags=PTHREAD),
     cpp("test_moe_bucket_cpu"),
     cpp("test_moe_cpu_cold_cpu", flags=PTHREAD),
     cpp("test_moe_kv_lend_hot_profile_cpu", flags=PTHREAD),

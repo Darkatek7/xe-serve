@@ -448,7 +448,13 @@ private:
         void* p = nullptr; size_t cap = 0;
         ~Bounce() { std::free(p); }
         uint8_t* get(size_t n) {
-            if (n > cap) { std::free(p); p = nullptr; if (posix_memalign(&p, kMoeIoAlign, n) != 0) throw std::runtime_error("posix_memalign failed"); cap = n; }
+            if (n > cap) {
+                std::free(p);
+                p = nullptr;
+                cap = 0;
+                if (posix_memalign(&p, kMoeIoAlign, n) != 0 || p == nullptr) throw std::runtime_error("posix_memalign failed");
+                cap = n;
+            }
             return static_cast<uint8_t*>(p);
         }
     };
@@ -549,10 +555,11 @@ public:
                  int host_slots, int ring_slots, const AllocHost& alloc, const uint8_t* probe_expect,
                  int threads = 8, const char* force_mode = nullptr,
                  const AllocHost& alloc_imported = nullptr, const FreeHost& free_imported = nullptr,
-                 std::vector<std::vector<size_t>> packed_sub_off = {})
+                 std::vector<std::vector<size_t>> packed_sub_off = {},
+                 bool avoid_direct_to_gpu_host = false)
         : E_(E), cold_(std::move(cold)), packed_sub_off_(std::move(packed_sub_off)),
           host_(E * (int)cold_.size(), host_slots), ring_slots_(ring_slots), pool_(threads),
-          free_imported_(free_imported) {
+          free_imported_(free_imported), avoid_direct_to_gpu_host_(avoid_direct_to_gpu_host) {
         try {
         if (E_ <= 0 || cold_.empty() || ring_slots_ < 2 || ring_slots_ % 2 != 0) throw std::invalid_argument("MoeTierStore: bad geometry");
         size_t max_slot = 0;
@@ -980,6 +987,7 @@ private:
     FreeHost free_imported_;
     std::vector<std::pair<uint8_t*, size_t>> imported_bufs_;
     bool using_imported_host_ = false;
+    bool avoid_direct_to_gpu_host_ = false;
     std::vector<uint8_t*> chunks_;
     uint8_t* ring_ = nullptr;
     MoeIoMode mode_ = MoeIoMode::Buffered;
@@ -1082,6 +1090,42 @@ private:
         const MoeColdRow& row = cold_[0][0];
         const uint64_t off = row.base_off;
         const size_t skew = (size_t)(off % kMoeIoAlign), len = moe_align_up(skew + row.per_expert);
+        auto probe_aligned_heap = [&](const std::string& bounce_note) -> bool {
+            void* raw = nullptr;
+            if (posix_memalign(&raw, kMoeIoAlign, len) != 0 || raw == nullptr) throw std::runtime_error("posix_memalign failed");
+            std::unique_ptr<void, decltype(&std::free)> heap(raw, &std::free);
+            ssize_t m = -1;
+            for (;;) {
+                m = ::pread(fd_dir_[row.file_idx], heap.get(), len, (off_t)(off - skew));
+                if (m < 0 && errno == EINTR) continue;
+                break;
+            }
+            if (m >= (ssize_t)(skew + row.per_expert)) {
+                if (expect && std::memcmp(static_cast<uint8_t*>(heap.get()) + skew, expect, row.per_expert) != 0) {
+                    throw std::runtime_error("Fail-closed: O_DIRECT probe read different bytes than the mapped file");
+                }
+                mode_ = MoeIoMode::Bounce;
+                note_ = bounce_note;
+                return true;
+            }
+            const int merr = m < 0 ? errno : 0;
+            if (m < 0 && merr != EFAULT && merr != EINVAL) {
+                throw std::runtime_error(std::string("Fail-closed: O_DIRECT probe read failed: ") + std::strerror(merr));
+            }
+            return false;
+        };
+        // Avoid Xe DRM O_DIRECT into GPU-mapped GTT/USM (measured 4.05x NVMe drop on Battlemage/Xe).
+        // Explicit XE_MOE_IO_MODE=direct above stays available for live AB/BA verification.
+        if (avoid_direct_to_gpu_host_) {
+            const char* why = using_imported_host_
+                ? "O_DIRECT via aligned anonymous host staging (avoids imported GTT bounce)"
+                : "O_DIRECT via aligned anonymous host staging (avoids zeMemAllocHost GTT bounce)";
+            if (!probe_aligned_heap(why)) {
+                mode_ = MoeIoMode::Buffered;
+                note_ = "O_DIRECT reads failed; buffered preads with posix_fadvise(DONTNEED)";
+            }
+            return;
+        }
         uint8_t* scratch = ring_;   // pinned, 4 KiB aligned, unused until the first prefill; len <= slot_bytes_
         ssize_t n = -1;
         for (;;) {
@@ -1097,18 +1141,7 @@ private:
         }
         const int err = n < 0 ? errno : 0;
         if (n < 0 && err != EFAULT && err != EINVAL) throw std::runtime_error(std::string("Fail-closed: O_DIRECT probe read failed: ") + std::strerror(err));
-        void* heap = nullptr;
-        if (posix_memalign(&heap, kMoeIoAlign, len) != 0) throw std::runtime_error("posix_memalign failed");
-        ssize_t m = -1;
-        for (;;) {
-            m = ::pread(fd_dir_[row.file_idx], heap, len, (off_t)(off - skew));
-            if (m < 0 && errno == EINTR) continue;
-            break;
-        }
-        const bool ok = m >= (ssize_t)(skew + row.per_expert) &&
-                        (!expect || std::memcmp(static_cast<uint8_t*>(heap) + skew, expect, row.per_expert) == 0);
-        std::free(heap);
-        if (ok) { mode_ = MoeIoMode::Bounce; note_ = std::string("O_DIRECT into pinned memory failed (") + (n < 0 ? std::strerror(err) : "short read") + "); aligned heap buffer + memcpy"; return; }
+        if (probe_aligned_heap(std::string("O_DIRECT into pinned memory failed (") + (n < 0 ? std::strerror(err) : "short read") + "); aligned heap buffer + memcpy")) return;
         mode_ = MoeIoMode::Buffered; note_ = "O_DIRECT reads failed; buffered preads with posix_fadvise(DONTNEED)";
     }
 };
