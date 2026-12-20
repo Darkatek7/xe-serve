@@ -752,7 +752,7 @@ inline Recommendation recommend(const Topology& t, const ModelProfile& m, const 
         std::string flags;
         if (gpus >= 2) {
             r.profile = "qwen38-flashnext-180b-2gpu-pp";
-            flags = " --pp auto --devices all --max-concurrent 4 --mtp-k 2 --kv-quant k8v4 --max-seq 262144";
+            flags = " --pp auto --devices all --max-concurrent 1 --kv-quant k8v4 --max-seq 262144 --no-vision";
             if (weights_gib > 0.0) {
                 std::ostringstream ns;
                 ns.setf(std::ios::fixed); ns << std::setprecision(1) << weights_gib;

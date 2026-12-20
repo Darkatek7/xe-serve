@@ -2054,9 +2054,6 @@ Qwen4Engine::Qwen4Engine(L0Runtime& l0, const std::string& kernel_dir, const std
         throw std::runtime_error("Fail-closed: a pipeline stage (--pp) cannot also be a tensor-parallel rank (--tp)");
     }
     q4_kv_layout_check(kv_layout_);
-    if (kv_asym() && (tp_size_ != 1 || layer_begin != 0 || layer_end >= 0)) {
-        throw std::runtime_error("Fail-closed: KV layout " + q4_kv_layout_name(kv_layout_) + " runs on one unsharded engine (no --tp / --pp)");
-    }
     // VER-014 opt-in: XE_GDN_SSTATE=fp32 (default, untouched) or bf16 (2.0x smaller S_state storage/traffic,
     // FP32 internal recurrence accumulators, strict dtype-tagged snapshots & graph keys).
     gdn_state_dtype_ = parse_gdn_sstate_dtype(std::getenv("XE_GDN_SSTATE"));
@@ -14076,7 +14073,7 @@ Qwen4TPGroup::Qwen4TPGroup(const std::vector<int>& device_indices,
                            const std::string& ngram_path,
                            int max_seq,
                            int max_batch,
-                           Q4KvQuant kv_quant,
+                           Q4KvLayout kv_layout,
                            bool kv_unified,
                            size_t kv_pool_bytes,
                            int max_decode_batch)
@@ -14114,7 +14111,7 @@ Qwen4TPGroup::Qwen4TPGroup(const std::vector<int>& device_indices,
         for (int r = 0; r < tp_size_; ++r) {
             ranks_[r] = std::make_unique<Qwen4Engine>(
                 *l0s_[r], kernel_dir, model_dir, ngram_path, max_seq, max_batch, r, tp_size_, &shared_st,
-                xe2::MoeCacheOptions{}, Q4KvLayout::symmetric(kv_quant), 0, -1, kv_unified, kv_pool_bytes, max_decode_batch_);
+                xe2::MoeCacheOptions{}, kv_layout, 0, -1, kv_unified, kv_pool_bytes, max_decode_batch_);
         }
 
         if (tp_size_ > 1) {
@@ -16519,7 +16516,7 @@ PPCensus qwen4_pp_census(const std::string& model_dir) {
 // =========================================================================
 Qwen4PPGroup::Qwen4PPGroup(const std::vector<int>& device_indices, bool force_spirv, const std::string& kernel_dir,
                            const std::string& model_dir, const std::string& ngram_path, int max_seq, int max_batch,
-                           Q4KvQuant kv_quant, const std::vector<int>& split, const MoeCacheOptions& moe_cache,
+                           Q4KvLayout kv_layout, const std::vector<int>& split, const MoeCacheOptions& moe_cache,
                            bool kv_unified, size_t kv_pool_bytes, int max_decode_batch)
     : pp_size_((int)device_indices.size()), max_seq_(max_seq), max_decode_batch_(std::clamp(max_decode_batch, 8, 32)) {
     if (pp_size_ < 2) throw std::runtime_error("Qwen4PPGroup requires >= 2 devices (--pp N with N >= 2)");
@@ -16587,7 +16584,7 @@ Qwen4PPGroup::Qwen4PPGroup(const std::vector<int>& device_indices, bool force_sp
     // observe the RAM pinned by earlier stages.
     for (int s = 0; s < pp_size_; ++s) {
         ranks_[(size_t)s] = std::make_unique<Qwen4Engine>(*l0s_[(size_t)s], kernel_dir, model_dir, ngram_path, max_seq, max_batch,
-                                                          0, 1, nullptr, mo[(size_t)s], Q4KvLayout::symmetric(kv_quant), bounds_[(size_t)s], bounds_[(size_t)s + 1],
+                                                          0, 1, nullptr, mo[(size_t)s], kv_layout, bounds_[(size_t)s], bounds_[(size_t)s + 1],
                                                           kv_unified, kv_pool_bytes, max_decode_batch_);
     }
     cfg_ = ranks_[0]->cfg_;

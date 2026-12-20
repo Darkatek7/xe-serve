@@ -2097,7 +2097,7 @@ public:
                  const std::string& ngram_path = "",
                  int max_seq = 32768,
                  int max_batch = 1024,
-                 Q4KvQuant kv_quant = Q4KvQuant::Bf16,
+                 Q4KvLayout kv_layout = {},
                  bool kv_unified = false,
                  size_t kv_pool_bytes = 0,
                  int max_decode_batch = 8);
@@ -2275,7 +2275,7 @@ public:
     // `split` holds the first layer of stages 1..pp-1 (--pp-split); empty picks the split that balances resident bytes.
     // `moe_cache` applies to every stage (its slot sizing and host budget are divided per stage).
     Qwen4PPGroup(const std::vector<int>& device_indices, bool force_spirv, const std::string& kernel_dir,
-                 const std::string& model_dir, const std::string& ngram_path, int max_seq, int max_batch, Q4KvQuant kv_quant,
+                 const std::string& model_dir, const std::string& ngram_path, int max_seq, int max_batch, Q4KvLayout kv_layout,
                  const std::vector<int>& split, const MoeCacheOptions& moe_cache,
                  bool kv_unified = false, size_t kv_pool_bytes = 0,
                  int max_decode_batch = 8);
