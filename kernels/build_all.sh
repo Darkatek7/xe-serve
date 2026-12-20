@@ -270,6 +270,10 @@ TARGETS = [
     ("qwen4_tree", "qwen4_tree_kernels.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt",
      5, True, None),
+    # Optional zero-copy shared-prefix paged KV kernels (XE_KV_ZEROCOPY_PREFIX=1): INT8 KV, 0-spill gated.
+    ("qwen4_paged_kv", "qwen4_paged_kv.cl",
+     "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
+     8, True, None),
 ]
 
 def ze_info_text(payload: bytes) -> str:

@@ -118,6 +118,7 @@ SUITES = [
     cpp("test_qwen4_dflash2_tp_cpu"),
     cpp("test_qwen4_exl3_cpu", flags=PTHREAD),
     cpp("test_qwen4_idx_rows_cpu"),
+    cpp("test_qwen4_kv_block_table_cpu", flags=PTHREAD),
     cpp("test_qwen4_launch_fusion_cpu"),
     cpp("test_qwen4_layer_slice_cpu"),
     cpp("test_qwen4_live_slot_mtp_cpu"),
