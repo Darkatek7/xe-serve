@@ -13449,15 +13449,18 @@ void Qwen4Engine::mtp_forward_slots(const MtpSlotRequest* reqs, int num_slots, b
     if (use_graph_replay_ && !mrope_step_active_ && !l0_.ts_enabled_) {
         try {
             if (imm_dirty_) { l0_.sync(); imm_dirty_ = false; }
-            auto it = graph_mtp_multi_slot_.find(gkey);
-            if (it == graph_mtp_multi_slot_.end()) {
-                make_room_for_graph(graph_mtp_multi_slot_, kMultiSlotGraphCacheSize);
+            auto* entry = graph_mtp_multi_slot_.find(gkey);
+            if (entry == nullptr) {
+                graph_mtp_multi_slot_.evict_if_full([&](CachedGraph& old) {
+                    l0_.wait_submission(old.last_submission);
+                    l0_.destroy_recorded(old.commands);
+                });
                 ze_command_list_handle_t cl = nullptr;
                 try {
                     cl = l0_.begin_record();
                     enqueue_mtp_slots_body(reqs, num_slots, flat_pos.data(), M_tot, from_target_h, compute_topk);
                     l0_.end_record(cl);
-                    it = graph_mtp_multi_slot_.emplace(gkey, CachedGraph{cl, 0}).first;
+                    entry = graph_mtp_multi_slot_.emplace(gkey, CachedGraph{cl, 0});
                 } catch (...) {
                     l0_.abort_record();
                     if (cl != nullptr) {
@@ -13466,8 +13469,8 @@ void Qwen4Engine::mtp_forward_slots(const MtpSlotRequest* reqs, int num_slots, b
                     throw;
                 }
             }
-            l0_.execute_recorded(it->second.commands);
-            it->second.last_submission = l0_.submit_seq_;
+            l0_.execute_recorded(entry->commands);
+            entry->last_submission = l0_.submit_seq_;
             topk_ready_ = (S_lmh > 0 && compute_topk);
             if (S_lmh > 0 && out_next_tokens != nullptr) {
                 std::memcpy(out_next_tokens, h_out_tok_, (size_t)S_lmh * sizeof(int));
@@ -15759,12 +15762,39 @@ void Qwen4Engine::enqueue_multi_slot_step_body(const int* slot_ids, const int* p
         }
         if (ms_num_spans <= 0 || ms_num_spans > kMsRows) ms_verify = false;
     }
+    int ms_min_b = 5, ms_max_b = 0;
+    for (int m = 0; m < M; ++m) {
+        const int b = depth_bucket(positions[m]);
+        ms_max_b = std::max(ms_max_b, b);
+        ms_min_b = std::min(ms_min_b, b);
+    }
+    int ms_gqa = (cfg_.num_kv_heads > 0) ? (cfg_.num_heads / cfg_.num_kv_heads) : 0;
+    for (int l = layer_begin_; l < layer_end_; ++l) {
+        if (!layers_[l].is_linear) {
+            const int hq = layers_[l].attn_o_proj.K / cfg_.head_dim;
+            const int hkv = (layers_[l].qkv_gate_proj.N - hq * 2 * cfg_.head_dim) / (2 * cfg_.head_dim);
+            if (hkv > 0) ms_gqa = hq / hkv;
+            break;
+        }
+    }
+    const Q4MsAttnPlan ms_step_plan = q4_plan_ms_attn(
+        ms_rows || ms_verify, kv_sym(Q4KvQuant::Int8), attn_xmx_ && !kv_is_manifold(), k_ms_attn_s1_xmx_ != nullptr,
+        ms_min_b, ms_max_b, M, std::min(max_batch_, 128), ms_gqa, cfg_.head_dim);
+    const bool ms_slot_indep = ms_rows && (ms_step_plan.mode != Q4MsAttnMode::FallbackPerSpan) &&
+                               !owns_layer(cfg_.ple_layer_idx) && !(cfg_.has_mtp && tp_rank_ == 0) &&
+                               k_ms_build_meta_ != nullptr && d_ms_commit_meta_ != nullptr && h_ms_commit_meta_ != nullptr;
     if (ms_rows || ms_verify) {
-        uint64_t sid[4] = {0u, 0u, 0u, 0u};
-        for (int m = 0; m < M; ++m) sid[m >> 3] |= (uint64_t)(slot_ids[m] & 0xFF) << ((m & 7) * 8);
         const int L = total_state_layers();
-        l0_.launch(k_ms_build_, (uint32_t)((kMsCols * L * kMsRows + 255) / 256), 1u, 1u, 256, 1, 1,
-                   d_ms_reg_, d_ms_tbl_, M, L, kMsRows, sid[0], sid[1], sid[2], sid[3]);
+        if (ms_slot_indep) {
+            l0_.h2d(d_ms_commit_meta_, h_ms_commit_meta_, (size_t)M * 4u * sizeof(int));
+            l0_.launch(k_ms_build_meta_, (uint32_t)((kMsCols * L * kMsRows + 255) / 256), 1u, 1u, 256, 1, 1,
+                       d_ms_reg_, d_ms_tbl_, d_ms_commit_meta_, M, L, kMsRows);
+        } else {
+            uint64_t sid[4] = {0u, 0u, 0u, 0u};
+            for (int m = 0; m < M; ++m) sid[m >> 3] |= (uint64_t)(slot_ids[m] & 0xFF) << ((m & 7) * 8);
+            l0_.launch(k_ms_build_, (uint32_t)((kMsCols * L * kMsRows + 255) / 256), 1u, 1u, 256, 1, 1,
+                       d_ms_reg_, d_ms_tbl_, M, L, kMsRows, sid[0], sid[1], sid[2], sid[3]);
+        }
         if (ms_verify) {
             l0_.h2d(d_ms_spans_, h_ms_spans_, (size_t)ms_num_spans * 2u * sizeof(int));
             l0_.h2d(d_ms_row_spans_, h_ms_row_spans_, (size_t)M * 2u * sizeof(int));
@@ -15884,15 +15914,7 @@ void Qwen4Engine::enqueue_multi_slot_step_body(const int* slot_ids, const int* p
 
             // All slots dense or all sparse share one launch per kernel; mixed dense+sparse buckets keep the per-span loop.
             // The sparse score writes one row per slot into d_idx_scores_, which holds min(max_batch_, 128) rows.
-            int ms_max_b = 0, ms_min_b = 5;
-            for (int m = 0; m < M; ++m) {
-                const int b = depth_bucket(positions[m]);
-                ms_max_b = std::max(ms_max_b, b);
-                ms_min_b = std::min(ms_min_b, b);
-            }
-            const Q4MsAttnPlan ms_plan = q4_plan_ms_attn(
-                ms_rows || ms_verify, kv_sym(Q4KvQuant::Int8), attn_xmx_ && !kv_is_manifold(), k_ms_attn_s1_xmx_ != nullptr,
-                ms_min_b, ms_max_b, M, std::min(max_batch_, 128), gqa, D);
+            const Q4MsAttnPlan& ms_plan = ms_step_plan;
             if (ms_plan.mode != Q4MsAttnMode::FallbackPerSpan) {
                 void* k_ptrs     = ms_col(0, state_l);
                 void* v_ptrs     = ms_col(1, state_l);
@@ -16250,6 +16272,8 @@ void Qwen4Engine::prepare_multi_slot_cl(const int* slot_ids, const int* position
     ue_reset_forward();
     pending_cl_ = nullptr;
     pending_graph_ = nullptr;
+    pending_uses_commit_meta_ = false;
+    static const bool ms_batch_disabled = env_flag_on("XE_NO_MS_BATCH");
     const bool ms_mf_ok = kv_is_manifold() && !verify &&
                           k_ms_qkv_rope_mf_ != nullptr && k_ms_attn_s1_mf_ != nullptr &&
                           k_ms_sparse_s1_mf_ != nullptr && k_attn_dec_s2_mf_ != nullptr;
@@ -16257,6 +16281,73 @@ void Qwen4Engine::prepare_multi_slot_cl(const int* slot_ids, const int* position
         (kv_sym(Q4KvQuant::Bf16) || kv_sym(Q4KvQuant::Int8) || ms_mf_ok) && M >= 2 && M <= std::min(kMsRows, max_decode_batch_) &&
         tp_size_ == 1 && !pp_stage()) {
         (void)ms_registry_current();
+    }
+    const auto span_size = [&](int row) {
+        int n = 1;
+        while (row + n < M && slot_ids[row + n] == slot_ids[row]) ++n;
+        return n;
+    };
+    bool ms_rows = !ms_batch_disabled && mod_q4_ms_ != nullptr && !verify && !mrope_step_active_ &&
+                   (kv_sym(Q4KvQuant::Bf16) || kv_sym(Q4KvQuant::Int8) || ms_mf_ok) &&
+                   M >= 2 && M <= std::min(kMsRows, max_decode_batch_) &&
+                   tp_size_ == 1 && !pp_stage() && ms_registry_ready();
+    for (int m = 0; ms_rows && m < M; ++m)
+        if (span_size(m) != 1 || slot_ids[m] < 0 || slot_ids[m] >= (int)slots_.size()) ms_rows = false;
+    bool ms_verify = !ms_batch_disabled && mod_q4_ms_ != nullptr && verify && !mrope_step_active_ &&
+                     k_ms_gdn_verify_ != nullptr && k_ms_idx_qk_pool_spans_ != nullptr &&
+                     (kv_sym(Q4KvQuant::Bf16) || kv_sym(Q4KvQuant::Int8)) &&
+                     M >= 2 && M <= std::min(kMsRows, max_decode_batch_) &&
+                     tp_size_ == 1 && !pp_stage() && ms_registry_ready();
+    if (ms_verify) {
+        int ms_num_spans = 0;
+        uint32_t seen_slots = 0u;
+        for (int m = 0; m < M;) {
+            const int sid = slot_ids[m];
+            const int n = span_size(m);
+            if (sid < 0 || sid >= (int)slots_.size() || sid >= 32 || (seen_slots & (1u << sid)) != 0u ||
+                n <= 0 || n > kMaxSingleVerifyM) {
+                ms_verify = false;
+                break;
+            }
+            seen_slots |= (1u << sid);
+            ++ms_num_spans;
+            m += n;
+        }
+        if (ms_num_spans <= 0 || ms_num_spans > kMsRows) ms_verify = false;
+    }
+    int ms_min_b = 5, ms_max_b = 0;
+    std::array<int, 32> row_buckets{};
+    for (int m = 0; m < M && m < 32; ++m) {
+        const int b = depth_bucket(positions[m]);
+        row_buckets[(size_t)m] = b;
+        ms_max_b = std::max(ms_max_b, b);
+        ms_min_b = std::min(ms_min_b, b);
+    }
+    int ms_gqa = (cfg_.num_kv_heads > 0) ? (cfg_.num_heads / cfg_.num_kv_heads) : 0;
+    for (int l = layer_begin_; l < layer_end_; ++l) {
+        if (!layers_[l].is_linear) {
+            const int hq = layers_[l].attn_o_proj.K / cfg_.head_dim;
+            const int hkv = (layers_[l].qkv_gate_proj.N - hq * 2 * cfg_.head_dim) / (2 * cfg_.head_dim);
+            if (hkv > 0) ms_gqa = hq / hkv;
+            break;
+        }
+    }
+    const bool ms_plan_active = ms_rows || ms_verify;
+    const Q4MsAttnPlan ms_step_plan = q4_plan_ms_attn(
+        ms_plan_active, kv_sym(Q4KvQuant::Int8), attn_xmx_ && !kv_is_manifold(), k_ms_attn_s1_xmx_ != nullptr,
+        ms_min_b, ms_max_b, M, std::min(max_batch_, 128), ms_gqa, cfg_.head_dim);
+    const bool uniform_ms_plan = ms_plan_active && (ms_step_plan.mode != Q4MsAttnMode::FallbackPerSpan);
+    const bool slot_indep = ms_rows && uniform_ms_plan &&
+                            !owns_layer(cfg_.ple_layer_idx) && !(cfg_.has_mtp && tp_rank_ == 0) &&
+                            k_ms_build_meta_ != nullptr && d_ms_commit_meta_ != nullptr && h_ms_commit_meta_ != nullptr;
+    if (slot_indep) {
+        l0_.wait_submission(commit_batch_stage_seq_);
+        for (int m = 0; m < M; ++m) {
+            h_ms_commit_meta_[m * 4 + 0] = slot_ids[m];
+            h_ms_commit_meta_[m * 4 + 1] = 0;
+            h_ms_commit_meta_[m * 4 + 2] = 0;
+            h_ms_commit_meta_[m * 4 + 3] = 0;
+        }
     }
     if (verify && h_ms_spans_ != nullptr && h_ms_row_spans_ != nullptr && M >= 1 && M <= kMsRows) {
         int sidx = 0;
@@ -16277,24 +16368,22 @@ void Qwen4Engine::prepare_multi_slot_cl(const int* slot_ids, const int* position
     }
     if (use_graph_replay_ && !mrope_step_active_ && !l0_.ts_enabled_ && M >= 1 && M <= 32) {
         if (imm_dirty_) { l0_.sync(); imm_dirty_ = false; }
-        // Graphs embed slot buffers, position-depth kernels and the vision/commit choice.
-        MultiSlotGraphKey key{};
-        key.M = static_cast<uint8_t>(M);
-        key.flags = static_cast<uint8_t>((compute_topk ? 1u : 0u) | (verify ? 2u : 0u));
-        key.gdn_state_dtype = static_cast<uint8_t>(gdn_state_dtype_);
-        for (int m = 0; m < M; ++m) {
-            key.slots[(size_t)m] = static_cast<uint8_t>(slot_ids[m]);
-            key.buckets[(size_t)m] = static_cast<uint8_t>(depth_bucket(positions[m]));
-        }
-        auto graph = graph_multi_slot_.find(key);
-        if (graph == graph_multi_slot_.end()) {
-            make_room_for_graph(graph_multi_slot_, kMultiSlotGraphCacheSize);
+        // Canonicalize graph key to match what enqueue_multi_slot_step_body actually bakes.
+        const MultiSlotGraphKey key = build_multi_slot_graph_key(
+            slot_ids, row_buckets.data(), M, compute_topk, verify,
+            static_cast<uint8_t>(gdn_state_dtype_), ms_plan_active, uniform_ms_plan, slot_indep);
+        auto* graph = graph_multi_slot_.find(key);
+        if (graph == nullptr) {
+            graph_multi_slot_.evict_if_full([&](CachedGraph& old) {
+                l0_.wait_submission(old.last_submission);
+                l0_.destroy_recorded(old.commands);
+            });
             ze_command_list_handle_t cl = nullptr;
             try {
                 cl = l0_.begin_record();
                 enqueue_multi_slot_step_body(slot_ids, positions, M, compute_topk, verify);
                 l0_.end_record(cl);
-                graph = graph_multi_slot_.emplace(key, CachedGraph{cl, 0}).first;
+                graph = graph_multi_slot_.emplace(key, CachedGraph{cl, 0});
             } catch (...) {
                 l0_.abort_record();
                 if (cl != nullptr) {
@@ -16303,8 +16392,9 @@ void Qwen4Engine::prepare_multi_slot_cl(const int* slot_ids, const int* position
                 throw;
             }
         }
-        pending_cl_ = graph->second.commands;
-        pending_graph_ = &graph->second;
+        pending_cl_ = graph->commands;
+        pending_graph_ = graph;
+        pending_uses_commit_meta_ = slot_indep;
         return;
     }
     if (tp_size_ > 1) {
@@ -16335,10 +16425,13 @@ void Qwen4Engine::submit_prepared_multi_slot_cl() {
     if (pending_cl_ != nullptr) {
         ze_command_list_handle_t cl = pending_cl_;
         CachedGraph* entry = pending_graph_;
+        const bool uses_meta = pending_uses_commit_meta_;
         pending_cl_ = nullptr;
         pending_graph_ = nullptr;
+        pending_uses_commit_meta_ = false;
         l0_.submit_recorded(cl);
         if (entry != nullptr) entry->last_submission = l0_.submit_seq_;
+        if (uses_meta) commit_batch_stage_seq_ = l0_.submit_seq_;
     }
 }
 

@@ -3871,10 +3871,16 @@ private:
         }
         // Deferred commits/ingests stay pipelined on the replay queue into the next round's propose_submit();
         // finish_job / admission / prefill / non-DFlash fallback drain explicitly when leaving DFlash rounds.
-        for (int i = slots - 1; i >= 0; --i) {
+        std::vector<std::pair<size_t, std::exception_ptr>> done_jobs;
+        for (int i = 0; i < slots; ++i) {
             if (!finished[i]) continue;
-            finish_job(active[indices[i]], free_slots, errors[i]);
-            active.erase(active.begin() + indices[i]);
+            done_jobs.emplace_back(indices[i], errors[i]);
+        }
+        std::sort(done_jobs.begin(), done_jobs.end(),
+                  [](const auto& a, const auto& b) { return a.first > b.first; });
+        for (const auto& [idx, err] : done_jobs) {
+            finish_job(active[idx], free_slots, err);
+            active.erase(active.begin() + idx);
         }
         return true;
     }
@@ -4214,10 +4220,16 @@ private:
                 }
             }
         }
-        for (int i = slots - 1; i >= 0; --i) {
+        std::vector<std::pair<size_t, std::exception_ptr>> done_jobs;
+        for (int i = 0; i < slots; ++i) {
             if (!finished[i]) continue;
-            finish_job(active[indices[i]], free_slots, errors[i]);
-            active.erase(active.begin() + indices[i]);
+            done_jobs.emplace_back(indices[i], errors[i]);
+        }
+        std::sort(done_jobs.begin(), done_jobs.end(),
+                  [](const auto& a, const auto& b) { return a.first > b.first; });
+        for (const auto& [idx, err] : done_jobs) {
+            finish_job(active[idx], free_slots, err);
+            active.erase(active.begin() + idx);
         }
         return true;
         }
@@ -4952,14 +4964,19 @@ private:
             slot_ids.clear(); tok_ids.clear(); cur_positions.clear();
             std::vector<size_t> dec_indices;
             for (size_t i = 0; i < active.size(); ++i) {
-                if (!active[i]->prefilling) {
-                    dec_indices.push_back(i);
-                    slot_ids.push_back(active[i]->slot_id);
-                    tok_ids.push_back(active[i]->cur_tok);
-                    cur_positions.push_back(active[i]->cur_pos);
-                }
+                if (!active[i]->prefilling) dec_indices.push_back(i);
             }
             if (dec_indices.empty()) continue;
+            // Canonicalize batch order by ascending slot_id so rotating request arrivals
+            // reuse recorded multi-slot, MTP, and DFlash-2 graphs instead of thrashing on C! permutations.
+            std::sort(dec_indices.begin(), dec_indices.end(), [&](size_t a, size_t b) {
+                return active[a]->slot_id < active[b]->slot_id;
+            });
+            for (size_t idx : dec_indices) {
+                slot_ids.push_back(active[idx]->slot_id);
+                tok_ids.push_back(active[idx]->cur_tok);
+                cur_positions.push_back(active[idx]->cur_pos);
+            }
             interleave_.on_decode();
 
             int M = (int)dec_indices.size();
@@ -5048,8 +5065,9 @@ private:
                     }
                 }
                 if (any_forced) {
-                    for (int k = (int)forced_done.size() - 1; k >= 0; --k) {
-                        const auto& [idx, error] = forced_done[(size_t)k];
+                    std::sort(forced_done.begin(), forced_done.end(),
+                              [](const auto& a, const auto& b) { return a.first > b.first; });
+                    for (const auto& [idx, error] : forced_done) {
                         finish_job(active[idx], free_slots, error);
                         active.erase(active.begin() + (ptrdiff_t)idx);
                     }
@@ -5390,8 +5408,9 @@ private:
                     to_remove.emplace_back(dec_indices[m], std::exception_ptr{});
                 }
             }
-            for (int k = (int)to_remove.size() - 1; k >= 0; --k) {
-                const auto& [idx, error] = to_remove[k];
+            std::sort(to_remove.begin(), to_remove.end(),
+                      [](const auto& a, const auto& b) { return a.first > b.first; });
+            for (const auto& [idx, error] : to_remove) {
                 finish_job(active[idx], free_slots, error);
                 active.erase(active.begin() + idx);
             }

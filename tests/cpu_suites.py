@@ -117,6 +117,7 @@ SUITES = [
     cpp("test_qwen4_dense_mlp_cpu"),
     cpp("test_qwen4_dflash2_tp_cpu"),
     cpp("test_qwen4_exl3_cpu", flags=PTHREAD),
+    cpp("test_qwen4_graph_cache_cpu", opt=["-O3", "-Wall", "-Wextra", "-Wuninitialized", "-Werror"]),
     cpp("test_qwen4_idx_rows_cpu"),
     cpp("test_qwen4_launch_fusion_cpu"),
     cpp("test_qwen4_layer_slice_cpu"),

@@ -5,6 +5,7 @@
 #include "draft_head_blocks.hpp"
 #include "json_mini.hpp"
 #include "qwen4_dflash_w4.hpp"
+#include "qwen4_graph_cache.hpp"
 
 #include <algorithm>
 #include <array>
@@ -160,62 +161,22 @@ struct Qwen4DFlash2Drafter::RankCtx {
     ze_command_list_handle_t graph_propose_[kQ4DraftMaxRows][kMaxSplits + 1]{}; // [K][splits], recorded on first use
     ze_command_list_handle_t graph_ingest_[17]{};                 // [n] for n = 1..16, recorded on first use
 
-    // Bounded LRU cache of recorded batched multi-slot propose command lists (XE_DFLASH_BATCH_PROPOSE=1).
-    struct BatchProposeGraphKey {
-        uint8_t n_slots = 0;
-        std::array<uintptr_t, 8> drafters{};
-        std::array<uint8_t, 8> ks{};
-        std::array<uint8_t, 8> splits{};
-        bool operator==(const BatchProposeGraphKey& o) const noexcept {
-            return n_slots == o.n_slots && drafters == o.drafters && ks == o.ks && splits == o.splits;
-        }
-    };
-    struct BatchProposeGraphKeyHash {
-        size_t operator()(const BatchProposeGraphKey& k) const noexcept {
-            uint64_t h = 14695981039346656037ULL;
-            auto mix64 = [&](uint64_t v) {
-                h ^= v;
-                h *= 1099511628211ULL;
-            };
-            mix64(k.n_slots);
-            for (int i = 0; i < k.n_slots && i < 8; ++i) {
-                mix64((uint64_t)k.drafters[(size_t)i]);
-                mix64(((uint64_t)k.ks[(size_t)i] << 8) | k.splits[(size_t)i]);
-            }
-            return (size_t)h;
-        }
-    };
+    // Bounded O(1) LRU cache of recorded batched multi-slot propose command lists (XE_DFLASH_BATCH_PROPOSE=1).
+    using BatchProposeGraphKey = xe2::BatchProposeGraphKey;
+    using BatchProposeGraphKeyHash = xe2::BatchProposeGraphKeyHash;
     struct BatchProposeCachedGraph {
         ze_command_list_handle_t commands = nullptr;
         uint64_t last_use = 0;
     };
-    static constexpr size_t kBatchProposeGraphCacheSize = 64;
-    std::unordered_map<BatchProposeGraphKey, BatchProposeCachedGraph, BatchProposeGraphKeyHash> batch_propose_graphs_;
+    static constexpr size_t kBatchProposeGraphCacheSize = kDefaultBatchProposeGraphCacheSize;
+    GraphLruCache<BatchProposeGraphKey, BatchProposeCachedGraph, BatchProposeGraphKeyHash> batch_propose_graphs_{kBatchProposeGraphCacheSize};
     uint64_t batch_propose_tick_ = 0;
 
-    // Bounded LRU cache of recorded batched multi-slot ingest command lists (reads fc_proj + 5x kv_proj ONCE across C slots).
-    struct BatchIngestGraphKey {
-        uint8_t n_slots = 0;
-        std::array<uintptr_t, 8> drafters{};
-        std::array<uint8_t, 8> ns{};
-        bool operator==(const BatchIngestGraphKey& o) const noexcept {
-            return n_slots == o.n_slots && drafters == o.drafters && ns == o.ns;
-        }
-    };
-    struct BatchIngestGraphKeyHash {
-        size_t operator()(const BatchIngestGraphKey& k) const noexcept {
-            uint64_t h = 14695981039346656037ULL;
-            auto mix64 = [&](uint64_t v) { h ^= v; h *= 1099511628211ULL; };
-            mix64(k.n_slots);
-            for (int i = 0; i < k.n_slots && i < 8; ++i) {
-                mix64((uint64_t)k.drafters[(size_t)i]);
-                mix64((uint64_t)k.ns[(size_t)i]);
-            }
-            return (size_t)h;
-        }
-    };
-    static constexpr size_t kBatchIngestGraphCacheSize = 64;
-    std::unordered_map<BatchIngestGraphKey, BatchProposeCachedGraph, BatchIngestGraphKeyHash> batch_ingest_graphs_;
+    // Bounded O(1) LRU cache of recorded batched multi-slot ingest command lists (reads fc_proj + 5x kv_proj ONCE across C slots).
+    using BatchIngestGraphKey = xe2::BatchIngestGraphKey;
+    using BatchIngestGraphKeyHash = xe2::BatchIngestGraphKeyHash;
+    static constexpr size_t kBatchIngestGraphCacheSize = kDefaultBatchIngestGraphCacheSize;
+    GraphLruCache<BatchIngestGraphKey, BatchProposeCachedGraph, BatchIngestGraphKeyHash> batch_ingest_graphs_{kBatchIngestGraphCacheSize};
     uint64_t batch_ingest_tick_ = 0;
     static constexpr int kBatchIngestMetaMaxRows = 32;
     static constexpr int kBatchIngestMetaMaxSlots = 16;
@@ -399,21 +360,19 @@ struct Qwen4DFlash2Drafter::RankCtx {
     ~RankCtx() {
         if (!batch_propose_graphs_.empty()) {
             try { l0_.sync_queue(); } catch (...) {}
-            for (auto& kv : batch_propose_graphs_) {
-                if (kv.second.commands) {
-                    try { l0_.destroy_recorded(kv.second.commands); } catch (...) {}
+            batch_propose_graphs_.clear([&](BatchProposeCachedGraph& entry) {
+                if (entry.commands) {
+                    try { l0_.destroy_recorded(entry.commands); } catch (...) {}
                 }
-            }
-            batch_propose_graphs_.clear();
+            });
         }
         if (!batch_ingest_graphs_.empty()) {
             try { l0_.sync_queue(); } catch (...) {}
-            for (auto& kv : batch_ingest_graphs_) {
-                if (kv.second.commands) {
-                    try { l0_.destroy_recorded(kv.second.commands); } catch (...) {}
+            batch_ingest_graphs_.clear([&](BatchProposeCachedGraph& entry) {
+                if (entry.commands) {
+                    try { l0_.destroy_recorded(entry.commands); } catch (...) {}
                 }
-            }
-            batch_ingest_graphs_.clear();
+            });
         }
         try {
             if (d_ingest_row_meta_) { l0_.free_device(d_ingest_row_meta_, (size_t)kBatchIngestMetaMaxRows * 4u * sizeof(int)); d_ingest_row_meta_ = nullptr; }
@@ -2687,17 +2646,12 @@ void Qwen4DFlash2Drafter::ingest_context_batch(const Q4DFlash2IngestSlot* slots,
         n_tot += sl.n;
     }
     if (use_graph_ && !l0_.ts_enabled_) {
-        auto it = rk.batch_ingest_graphs_.find(gkey);
-        if (it == rk.batch_ingest_graphs_.end()) {
-            if (rk.batch_ingest_graphs_.size() >= RankCtx::kBatchIngestGraphCacheSize) {
-                auto oldest = std::min_element(rk.batch_ingest_graphs_.begin(), rk.batch_ingest_graphs_.end(),
-                                               [](const auto& a, const auto& b) {
-                                                   return a.second.last_use < b.second.last_use;
-                                               });
+        auto* entry = rk.batch_ingest_graphs_.find(gkey);
+        if (entry == nullptr) {
+            rk.batch_ingest_graphs_.evict_if_full([&](RankCtx::BatchProposeCachedGraph& old) {
                 rk.l0_.sync_queue();
-                rk.l0_.destroy_recorded(oldest->second.commands);
-                rk.batch_ingest_graphs_.erase(oldest);
-            }
+                rk.l0_.destroy_recorded(old.commands);
+            });
             ze_command_list_handle_t cl = rk.l0_.begin_record();
             try {
                 rk.enqueue_ingest_batch(slots, n_slots, n_tot);
@@ -2707,11 +2661,11 @@ void Qwen4DFlash2Drafter::ingest_context_batch(const Q4DFlash2IngestSlot* slots,
                 rk.l0_.destroy_recorded(cl);
                 throw;
             }
-            it = rk.batch_ingest_graphs_.emplace(gkey, RankCtx::BatchProposeCachedGraph{cl, 0}).first;
+            entry = rk.batch_ingest_graphs_.emplace(gkey, RankCtx::BatchProposeCachedGraph{cl, 0});
         }
-        it->second.last_use = ++rk.batch_ingest_tick_;
+        entry->last_use = ++rk.batch_ingest_tick_;
         if (rk.target_.imm_dirty_) { rk.l0_.sync(); rk.target_.imm_dirty_ = false; }
-        rk.l0_.submit_recorded(it->second.commands);
+        rk.l0_.submit_recorded(entry->commands);
         if (defer && async_commit_) {
             const uint64_t seq = rk.l0_.defer_last_submission();
             rk.ingest_seq_ = seq;
@@ -3955,17 +3909,12 @@ bool Qwen4DFlash2Drafter::propose_batch_slots(const Q4DFlash2BatchSlot* slots, i
     }
 
     if (use_graph_ && !l0_.ts_enabled_) {
-        auto it = rk.batch_propose_graphs_.find(gkey);
-        if (it == rk.batch_propose_graphs_.end()) {
-            if (rk.batch_propose_graphs_.size() >= RankCtx::kBatchProposeGraphCacheSize) {
-                auto oldest = std::min_element(rk.batch_propose_graphs_.begin(), rk.batch_propose_graphs_.end(),
-                                               [](const auto& a, const auto& b) {
-                                                   return a.second.last_use < b.second.last_use;
-                                               });
+        auto* entry = rk.batch_propose_graphs_.find(gkey);
+        if (entry == nullptr) {
+            rk.batch_propose_graphs_.evict_if_full([&](RankCtx::BatchProposeCachedGraph& old) {
                 rk.l0_.sync_queue();
-                rk.l0_.destroy_recorded(oldest->second.commands);
-                rk.batch_propose_graphs_.erase(oldest);
-            }
+                rk.l0_.destroy_recorded(old.commands);
+            });
             ze_command_list_handle_t cl = rk.l0_.begin_record();
             try {
                 rk.enqueue_propose_batch(slots, n_slots, splits_per_slot.data(), M_tot, K_tot);
@@ -3975,11 +3924,11 @@ bool Qwen4DFlash2Drafter::propose_batch_slots(const Q4DFlash2BatchSlot* slots, i
                 try { rk.l0_.destroy_recorded(cl); } catch (...) {}
                 throw;
             }
-            it = rk.batch_propose_graphs_.emplace(gkey, RankCtx::BatchProposeCachedGraph{cl, 0}).first;
+            entry = rk.batch_propose_graphs_.emplace(gkey, RankCtx::BatchProposeCachedGraph{cl, 0});
         }
         if (rk.target_.imm_dirty_) { rk.l0_.sync(); rk.target_.imm_dirty_ = false; }
-        it->second.last_use = ++rk.batch_propose_tick_;
-        rk.l0_.submit_recorded(it->second.commands);
+        entry->last_use = ++rk.batch_propose_tick_;
+        rk.l0_.submit_recorded(entry->commands);
         if (is_xedraft_ && ar32_w_) {
             for (int i = 0; i < n_slots; ++i) {
                 slots[i].drafter->prewarm_ar32(slots[i].k, i == 0);

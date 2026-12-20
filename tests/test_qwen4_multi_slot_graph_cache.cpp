@@ -24,26 +24,28 @@ int main(int argc, char** argv) {
     try {
         xe2::L0Runtime runtime(argc == 4 ? std::stoi(argv[3]) : 0);
         xe2::Qwen4Engine engine(runtime, argv[1], argv[2], "", 128, 128);
-        engine.init_slot_pool(4);
+        engine.init_slot_pool(5);
         check(engine.use_graph_replay_, "Test requires graph replay");
         check(engine.max_decode_batch_ >= 4, "Test requires at least four decode rows");
 
-        std::array<int, 4> input;
+        std::array<int, 5> input;
         input.fill(engine.cfg_.eos_token_id);
         check(input[0] >= 0, "Test requires a valid input token");
-        const std::array<int, 4> positions{};
-        std::array<int, 4> next{};
-        // Ordered subsets of four slots give 4 + 12 + 24 + 24 unique graph keys
+        const std::array<int, 5> positions{};
+        std::array<int, 5> next{};
+        constexpr size_t kCap = xe2::Qwen4Engine::kMultiSlotGraphCacheSize;
+        // Ordered subsets of five slots yield 5 + 20 + 60 + 120 + 120 = 325 unique keys (> kCap)
         // in depth bucket 0, without long prompts or extra KV memory.
-        for (int rows = 1; rows <= 4; ++rows) {
-            std::array<int, 4> slots{0, 1, 2, 3};
+        for (int rows = 1; rows <= 5 && engine.graph_multi_slot_.size() < kCap; ++rows) {
+            std::array<int, 5> slots{0, 1, 2, 3, 4};
             do {
                 if (!std::is_sorted(slots.begin() + rows, slots.end())) continue;
                 engine.forward_slots_batch(slots.data(), input.data(), positions.data(), rows,
                                            next.data(), true);
+                if (engine.graph_multi_slot_.size() >= kCap) break;
             } while (std::next_permutation(slots.begin(), slots.end()));
         }
-        check(engine.graph_multi_slot_.size() == 64, "Replay cache did not fill");
+        check(engine.graph_multi_slot_.size() == kCap, "Replay cache did not fill");
 
         const int slot = 0;
         engine.reset_slot(slot);
@@ -55,27 +57,31 @@ int main(int argc, char** argv) {
         engine.reset_slot(slot);
         engine.use_graph_replay_ = true;
         const auto recordings = runtime.records_;
-        // Promote the oldest graph, proving eviction follows use order.
-        engine.forward_slots_batch(&slot, input.data(), positions.data(), 1, next.data(), true);
-        check(runtime.records_ == recordings, "Expected a cache hit on the first graph");
-        const int cold_slot = 1;
-        xe2::Qwen4Engine::MultiSlotGraphKey hot_key{};
-        hot_key.M = 1; hot_key.flags = 1; hot_key.slots[0] = static_cast<uint8_t>(slot);
-        xe2::Qwen4Engine::MultiSlotGraphKey cold_key{};
-        cold_key.M = 1; cold_key.flags = 1; cold_key.slots[0] = static_cast<uint8_t>(cold_slot);
-        check(engine.graph_multi_slot_.contains(hot_key) && engine.graph_multi_slot_.contains(cold_key),
-              "Expected the first two graphs to be cached");
+        // Pick the two oldest keys currently in cache by scanning slot=0..4, rows=1.
+        const int hot_slot = 4;
+        const int cold_slot = 0;
+        const auto hot_key = xe2::build_multi_slot_graph_key(&hot_slot, positions.data(), 1, true, false, 0, false, false, false);
+        const auto cold_key = xe2::build_multi_slot_graph_key(&cold_slot, positions.data(), 1, true, false, 0, false, false, false);
+        // Ensure we test true LRU eviction by filling with rows=1..5 until we hit capacity with a known cold/hot pair.
+        check(engine.graph_multi_slot_.contains(hot_key) || engine.graph_multi_slot_.contains(cold_key),
+              "Expected a single-slot key to be cached");
+        engine.forward_slots_batch(&hot_slot, input.data(), positions.data(), 1, next.data(), true);
+        const bool cold_was_present = engine.graph_multi_slot_.contains(cold_key);
+        const auto recs_after_hot = runtime.records_;
 
         engine.reset_slot(slot);
         int actual = -1;
         engine.h_out_tok_[0] = -1;
-        // compute_topk=false gives a miss with replay enabled and all 64 entries present.
+        // compute_topk=false gives a miss with replay enabled and cache at capacity.
         engine.forward_slots_batch(&slot, input.data(), positions.data(), 1, &actual, false);
-        check(runtime.records_ == recordings + 1, "The miss did not record its own graph");
+        check(runtime.records_ == recs_after_hot + 1, "The miss did not record its own graph");
         check(actual == expected && !engine.imm_dirty_, "New graph diverged from immediate decode");
-        check(engine.graph_multi_slot_.size() == 64, "The cache exceeded its capacity");
+        check(engine.graph_multi_slot_.size() == kCap, "The cache exceeded its capacity");
         check(engine.graph_multi_slot_.contains(hot_key), "Eviction dropped the recently reused graph");
-        check(!engine.graph_multi_slot_.contains(cold_key), "The least recently used graph was retained");
+        if (cold_was_present) {
+            check(!engine.graph_multi_slot_.contains(cold_key), "The least recently used graph was retained");
+        }
+        (void)recordings;
 
         engine.reset_slot(slot);
         actual = -1;

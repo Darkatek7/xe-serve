@@ -26,6 +26,7 @@
 #include "qwen4_moe_route_order.hpp"
 #include "qwen4_moe_route_dump.hpp"
 #include "qwen4_moe_tiers.hpp"
+#include "qwen4_graph_cache.hpp"
 #include "qwen4_multislot_dispatch.hpp"
 #include "qwen4_ngram.hpp"
 #include "qwen4_lora.hpp"
@@ -989,69 +990,18 @@ public:
     static constexpr size_t kStepGraphCacheSize = 32;
     std::unordered_map<Q4StepGraphKey, CachedGraph, Q4StepGraphKeyHash> graph_step_;
     template <class Map> void make_room_for_graph(Map& cache, size_t capacity);
-    struct MultiSlotGraphKey {
-        uint8_t M = 0;
-        uint8_t flags = 0;
-        uint8_t gdn_state_dtype = 0; // GdnStateDtype (0 = F32, 1 = BF16)
-        std::array<uint8_t, 32> slots{};
-        std::array<uint8_t, 32> buckets{};
-        bool operator==(const MultiSlotGraphKey& o) const noexcept {
-            return M == o.M && flags == o.flags && gdn_state_dtype == o.gdn_state_dtype &&
-                   slots == o.slots && buckets == o.buckets;
-        }
-    };
-    struct MultiSlotGraphKeyHash {
-        size_t operator()(const MultiSlotGraphKey& k) const noexcept {
-            uint64_t h = 14695981039346656037ULL;
-            auto mix = [&](uint8_t b) { h ^= b; h *= 1099511628211ULL; };
-            mix(k.M);
-            mix(k.flags);
-            mix(k.gdn_state_dtype);
-            for (int m = 0; m < k.M && m < 32; ++m) {
-                mix(k.slots[(size_t)m]);
-                mix(k.buckets[(size_t)m]);
-            }
-            return (size_t)h;
-        }
-    };
-    static constexpr size_t kMultiSlotGraphCacheSize = 64;
-    std::unordered_map<MultiSlotGraphKey, CachedGraph, MultiSlotGraphKeyHash> graph_multi_slot_;
+    using MultiSlotGraphKey = xe2::MultiSlotGraphKey;
+    using MultiSlotGraphKeyHash = xe2::MultiSlotGraphKeyHash;
+    static constexpr size_t kMultiSlotGraphCacheSize = kDefaultMultiSlotGraphCacheSize;
+    GraphLruCache<MultiSlotGraphKey, CachedGraph, MultiSlotGraphKeyHash> graph_multi_slot_{kMultiSlotGraphCacheSize};
     CachedGraph* pending_graph_ = nullptr; // cache entry behind pending_cl_, stamped when it is submitted
+    bool pending_uses_commit_meta_ = false;
 
-    // Bounded LRU cache of recorded batched multi-slot MTP command lists (XE_MTP_BATCH_DRAFT=1).
-    struct MtpMultiSlotGraphKey {
-        uint8_t num_slots = 0;
-        uint8_t M = 0;
-        uint8_t flags = 0; // bit0=from_target_h, bit1=compute_topk, bit2=contiguous_lanes, bit3=direct_lmh
-        std::array<uint8_t, kQ4ExactVerifyRows> slot_ids{};
-        std::array<uint8_t, kQ4ExactVerifyRows> state_lanes{};
-        std::array<uint8_t, kQ4ExactVerifyRows> n_rows{};
-        std::array<uint8_t, kQ4ExactVerifyRows> buckets{};
-        std::array<uint8_t, kQ4ExactVerifyRows> want_lmh{};
-        bool operator==(const MtpMultiSlotGraphKey& o) const noexcept {
-            return num_slots == o.num_slots && M == o.M && flags == o.flags &&
-                   slot_ids == o.slot_ids && state_lanes == o.state_lanes &&
-                   n_rows == o.n_rows && buckets == o.buckets && want_lmh == o.want_lmh;
-        }
-    };
-    struct MtpMultiSlotGraphKeyHash {
-        size_t operator()(const MtpMultiSlotGraphKey& k) const noexcept {
-            uint64_t h = 14695981039346656037ULL;
-            auto mix = [&](uint8_t b) { h ^= b; h *= 1099511628211ULL; };
-            mix(k.num_slots);
-            mix(k.M);
-            mix(k.flags);
-            for (int i = 0; i < k.num_slots && i < kQ4ExactVerifyRows; ++i) {
-                mix(k.slot_ids[(size_t)i]);
-                mix(k.state_lanes[(size_t)i]);
-                mix(k.n_rows[(size_t)i]);
-                mix(k.buckets[(size_t)i]);
-                mix(k.want_lmh[(size_t)i]);
-            }
-            return (size_t)h;
-        }
-    };
-    std::unordered_map<MtpMultiSlotGraphKey, CachedGraph, MtpMultiSlotGraphKeyHash> graph_mtp_multi_slot_;
+    // Bounded O(1) LRU cache of recorded batched multi-slot MTP command lists (XE_MTP_BATCH_DRAFT=1).
+    using MtpMultiSlotGraphKey = xe2::MtpMultiSlotGraphKey;
+    using MtpMultiSlotGraphKeyHash = xe2::MtpMultiSlotGraphKeyHash;
+    static constexpr size_t kMtpMultiSlotGraphCacheSize = kDefaultMtpMultiSlotGraphCacheSize;
+    GraphLruCache<MtpMultiSlotGraphKey, CachedGraph, MtpMultiSlotGraphKeyHash> graph_mtp_multi_slot_{kMtpMultiSlotGraphCacheSize};
     bool mtp_batch_draft_ = true; // XE_MTP_BATCH_DRAFT=0|1 (default 1)
 
     // Batched multi-slot pointer-table decode/verify/commit (kernels/qwen4_multislot.cl, 128-GRF): one launch per
