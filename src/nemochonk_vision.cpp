@@ -301,7 +301,7 @@ struct NemoChonkVisionEncoder::Impl {
             gemm(dh.ptr, base + lay.wqkv, bufA.ptr, N, 3 * D, D);
             rt->launch(k_rope, cdiv(H * HD / 2, 128), (uint32_t)N, 1, 128, 1, 1,
                        bufA.ptr, dcos.ptr, dsin.ptr, N, H, HD, 3 * D, D);
-            if (scalar_attn) {
+            if (scalar_attn || !k_attn_xmx) {
                 rt->launch(k_attn_scalar, cdiv(N, 32), (uint32_t)H, 1, 128, 1, 1,
                            bufA.ptr, bufB.ptr, N, H, 3 * D, D, 2 * D, scale);
             } else {
@@ -397,7 +397,7 @@ NemoChonkVisionEncoder::NemoChonkVisionEncoder(L0Runtime& rt, const std::string&
     d.k_rms = rt.get_kernel(d.mod_v, "ncv_rmsnorm_bf16");
     d.k_rope = rt.get_kernel(d.mod_v, "ncv_rope2d_bf16");
     d.k_attn_scalar = rt.get_kernel(d.mod_v, "ncv_attn_d128_bf16");
-    d.k_attn_xmx = rt.get_kernel(d.mod_v, "ncv_attn_d128_xmx_bf16");
+    d.k_attn_xmx = rt.try_get_kernel(d.mod_v, "ncv_attn_d128_xmx_bf16");
     d.k_swiglu = rt.get_kernel(d.mod_v, "ncv_swiglu_bf16");
     d.k_add = rt.get_kernel(d.mod_v, "ncv_add_bf16");
     d.k_merge = rt.get_kernel(d.mod_v, "ncv_patch_merge_bf16");
