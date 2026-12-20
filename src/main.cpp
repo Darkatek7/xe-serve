@@ -5644,14 +5644,22 @@ static int run_qwen4_session(EngineT& engine,
                                  need_full_logits ? logits_host.data() : nullptr,
                                  /*is_verify=*/false, /*compute_topk=*/use_gpu_topk);
         }
-        if (is_last && eats64 != nullptr) {
+        if (eats64 != nullptr) {
             if constexpr (std::is_same_v<EngineT, xe2::Qwen4Engine>) {
-                engine.read_topk_logits(1, 64, topk_vals.data(), topk_idxs.data());
                 std::vector<uint16_t> taps_bf16((size_t)eats64->n_taps() * (size_t)engine.cfg_.hidden_size);
-                engine.read_dflash_tap_row(chunk - 1, taps_bf16.data());
-                eats64->add_row(0, (uint32_t)(n_prompt - 1), (uint32_t)n_prompt,
-                                (uint32_t)prompt[(size_t)n_prompt - 1], topk_vals.data(), topk_idxs.data(), sp,
-                                taps_bf16.data(), sp.seed);
+                const int ctx_end = is_last ? (chunk - 1) : chunk;
+                for (int ci = 0; ci < ctx_end; ++ci) {
+                    engine.read_dflash_tap_row(ci, taps_bf16.data());
+                    eats64->add_context_row(0, (uint32_t)(pos + ci), (uint32_t)n_prompt,
+                                            (uint32_t)prompt[(size_t)(pos + ci)], taps_bf16.data(), sp.seed);
+                }
+                if (is_last) {
+                    engine.read_topk_logits(1, 64, topk_vals.data(), topk_idxs.data());
+                    engine.read_dflash_tap_row(chunk - 1, taps_bf16.data());
+                    eats64->add_row(0, (uint32_t)(n_prompt - 1), (uint32_t)n_prompt,
+                                    (uint32_t)prompt[(size_t)n_prompt - 1], topk_vals.data(), topk_idxs.data(), sp,
+                                    taps_bf16.data(), sp.seed);
+                }
             }
         }
         if (is_last) {

@@ -277,7 +277,7 @@ def decode_lmhead_fp16(target_dir, cache_path, chunk_cols=None):
                 if c0 % 128:
                     raise RuntimeError("XE_LMHEAD_RESUME_COL must be a multiple of 128")
             assert c0 % 128 == 0 and c1 % 128 == 0
-            tr = trs[:, c0 // 16:c1 // 16, :]
+            tr = np.ascontiguousarray(trs[:, c0 // 16:c1 // 16, :]).view(np.uint16)
             w = qex.decode_matrix(tr, suh, svh_all[c0:c1], bits2)
             out[:, c0:c1] = w.astype(np.float16)
             print(f"[lmhead] decoded {c1}/{VOCAB} columns", flush=True)
@@ -303,16 +303,22 @@ def make_samples(shards, context):
     samples = []
     for sh in shards:
         pos = sh["meta"]["position"]
+        flags = sh["meta"]["flags"]
         prompt_len = int(sh["meta"]["prompt_len"][0])
         n = len(pos)
-        for a in range(context, n - (BLOCK - 1)):
-            # The exporter stores the final prefill row and then every decode row.  Require a
-            # fully contiguous context and seven contiguous teacher rows; supervise generated anchors only.
-            if int(pos[a]) < prompt_len:
+        for a in range(1, n - (BLOCK - 1)):
+            # Supervise generated anchors only (flags == 0, pos >= prompt_len) with
+            # seven contiguous teacher rows ahead. Context uses up to `context` prior
+            # rows (preserving pos=0 attention sink when full prompt taps are present).
+            if int(pos[a]) < prompt_len or int(flags[a]) != 0:
                 continue
-            if int(pos[a]) - int(pos[a - context]) != context:
+            if a < context and int(pos[0]) != 0:
                 continue
             if int(pos[a + BLOCK - 2]) - int(pos[a]) != BLOCK - 2:
+                continue
+            # Check contiguous context tail
+            tail_start = max(0, a - context)
+            if int(pos[a]) - int(pos[tail_start]) != a - tail_start:
                 continue
             samples.append((sh, a))
     return samples
@@ -320,9 +326,11 @@ def make_samples(shards, context):
 
 def build_batch(samples, picks, context):
     bs = len(picks)
-    ct = np.zeros((bs, context, 5 * H), np.float16)
+    # Use the shortest available context in the batch (capped at `context`) so all rows share one tensor width.
+    eff_ctx = min(context, min(samples[int(pi)][1] for pi in picks))
+    ct = np.zeros((bs, eff_ctx, 5 * H), np.float16)
     ids0 = np.zeros((bs,), np.int64)
-    cpos = np.zeros((bs, context), np.float32)
+    cpos = np.zeros((bs, eff_ctx), np.float32)
     bpos = np.zeros((bs, BLOCK), np.float32)
     sids = np.zeros((bs, BLOCK - 1, TOP_K), np.int64)
     slps = np.zeros((bs, BLOCK - 1, TOP_K), np.float32)
@@ -331,9 +339,17 @@ def build_batch(samples, picks, context):
     for bi, pi in enumerate(picks):
         sh, a = samples[int(pi)]
         rows_used.append((sh["path"], a))
-        ct[bi] = sh["taps"][a-context:a].reshape(context, 5 * H)
+        if a <= eff_ctx:
+            idx = np.arange(0, eff_ctx)
+        elif int(sh["meta"]["position"][0]) == 0 and eff_ctx >= 8:
+            # Keep the first 4 sink/prompt-header positions plus the most recent eff_ctx-4 positions.
+            sink = 4
+            idx = np.concatenate((np.arange(0, sink), np.arange(a - (eff_ctx - sink), a)))
+        else:
+            idx = np.arange(a - eff_ctx, a)
+        ct[bi] = sh["taps"][idx].reshape(eff_ctx, 5 * H)
         ids0[bi] = sh["meta"]["input_token"][a]
-        cpos[bi] = sh["meta"]["position"][a-context:a]
+        cpos[bi] = sh["meta"]["position"][idx]
         bpos[bi] = sh["meta"]["position"][a] + np.arange(BLOCK)
         for d in range(BLOCK - 1):
             # Draft depth d is emitted by mask slot d+1 and supervised by teacher row a+d:
@@ -415,6 +431,8 @@ def main():
     ap.add_argument("--seed", type=int, default=1234)
     ap.add_argument("--rope-aug", action=argparse.BooleanOptionalAction, default=True)
     ap.add_argument("--no-ema", action="store_true")
+    ap.add_argument("--min-init-top1", type=float, default=0.20,
+                    help="Fail-closed floor on eval-init top1 (set 0 to disable)")
     args = ap.parse_args()
     torch.manual_seed(args.seed)
     dev = torch.device(args.device)
@@ -453,6 +471,11 @@ def main():
     if eval_samples:
         eval_init = evaluate(model, lmhead, emb, eval_samples, args.context, dev)
         print("[eat-train] eval-init " + json.dumps(eval_init), flush=True)
+        if args.min_init_top1 > 0.0 and eval_init["top1"] < args.min_init_top1:
+            raise RuntimeError(
+                f"Fail-closed: eval-init top1={eval_init['top1']:.4f} < --min-init-top1={args.min_init_top1:.4f} "
+                "(check lm_head EXL3 decode / EATS64 tap alignment before training)"
+            )
     for step in range(1, args.steps + 1):
         picks = rng.choice(len(samples), size=args.batch, replace=len(samples) < args.batch)
         batch = build_batch(samples, picks, args.context)

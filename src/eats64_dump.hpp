@@ -157,6 +157,22 @@ public:
         rows_.push_back(std::move(r));
     }
 
+    // Prompt-context-only row (flags = 1): stores exact fp16 target taps for pos < n_prompt - 1
+    // (including the pos=0 attention sink) without teacher logits.
+    void add_context_row(uint32_t seq_id, uint32_t position, uint32_t prompt_len, uint32_t input_token,
+                         const uint16_t* taps_bf16, uint64_t seed = 0) {
+        if (rows_.size() >= max_rows_) throw std::runtime_error("EATS64 row cap reached (set XE_EATS64_MAX_ROWS)");
+        Row r;
+        r.seq_id = seq_id; r.position = position; r.prompt_len = prompt_len; r.input_token = input_token;
+        r.flags = 1u; r.group = group_; r.seed_lo = (uint32_t)seed;
+        r.taps.resize(tap_layer_ids_.size() * (size_t)hidden_size_);
+        for (size_t i = 0; i < r.taps.size(); ++i)
+            r.taps[i] = exl3_f32_to_f16_rtne(exl3_bf16_to_f32(taps_bf16[i]));
+        r.top_ids.fill(-1); r.log_probs.fill(0);
+        r.tail_mass = 1.0f;
+        rows_.push_back(std::move(r));
+    }
+
     void set_last_target(uint32_t token) {
         if (!rows_.empty()) rows_.back().target_token = token;
     }
