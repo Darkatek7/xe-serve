@@ -11,9 +11,11 @@ The XeDraft-v2 L2 draft head interprets the first ``--static-n`` entries as its
  ASCII-first fallback for unobserved tokens. It writes exactly
  ``static_n + ring_n`` little-endian int32 ids (12,288 + 4,096 by default).
 
-Use at least one broad code corpus and one broad English prose corpus. Do not
-use benchmark prompts or benchmark outputs as corpus input: the map should be a
-general traffic prior, not eval leakage.
+Use at least one broad code corpus and one broad English prose corpus. Balance
+mixed-domain input with one aligned ``--corpus-weight`` per ``--corpus`` when
+the byte sizes of the input domains differ. Do not use benchmark prompts or
+benchmark outputs as corpus input: the map should be a general traffic prior,
+not eval leakage.
 
 The optional ``tokenizers`` Python package is used for exact Muse byte-level BPE
 counting when installed. Without it, the stdlib byte-level BPE fallback in
@@ -27,6 +29,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import struct
 import sys
@@ -85,7 +88,7 @@ def tokenizer_path(path: Path) -> Path:
 
 def _iter_corpus_files(root: Path, max_file_bytes: int) -> list[Path]:
     if root.is_file():
-        return [root] if root.stat().st_size <= max_file_bytes else []
+        return [root] if root.stat().st_size > 0 else []
     if not root.is_dir():
         raise MuseVocabMapError(f"corpus path does not exist: {root}")
     out: list[Path] = []
@@ -99,7 +102,7 @@ def _iter_corpus_files(root: Path, max_file_bytes: int) -> list[Path]:
                 continue
             path = Path(dirpath) / name
             try:
-                if 0 < path.stat().st_size <= max_file_bytes:
+                if path.stat().st_size > 0:
                     out.append(path)
             except OSError:
                 continue
@@ -362,12 +365,40 @@ def build_file(
     backend: str = "auto",
     vocab_size: int = 202048,
     report_json: Path | None = None,
+    max_file_bytes: int = _DEFAULT_MAX_FILE_BYTES,
+    max_bytes_per_root: int = _DEFAULT_MAX_CORPUS_BYTES_PER_ROOT,
+    corpus_weights: list[float] | None = None,
 ) -> tuple[list[int], dict[str, object]]:
     tok_file = tokenizer_path(tokenizer)
     id_to_token, vocab, merges, _specials = base.load_tokenizer(tok_file)
     if vocab_size and len(vocab) != vocab_size:
         raise MuseVocabMapError(f"tokenizer vocab {len(vocab)} != --vocab-size {vocab_size}")
-    counts, count_stats = count_corpus(tok_file, vocab, merges, corpora, backend=backend)
+    if max_file_bytes <= 0 or max_bytes_per_root <= 0:
+        raise MuseVocabMapError("corpus byte caps must be positive")
+    weights = list(corpus_weights) if corpus_weights is not None else [1.0] * len(corpora)
+    if len(weights) != len(corpora):
+        raise MuseVocabMapError("--corpus-weight must be repeated exactly once per --corpus")
+    if any((not math.isfinite(w)) or w < 0.0 for w in weights):
+        raise MuseVocabMapError("corpus weights must be finite non-negative numbers")
+    if corpora and not any(w > 0.0 for w in weights):
+        raise MuseVocabMapError("at least one corpus weight must be positive")
+    counts: Counter[int] = Counter()
+    count_stats: dict[str, int | str] = {"backend": "none", "files": 0, "bytes": 0, "roots": 0, "tokens": 0}
+    for corpus, weight in zip(corpora, weights):
+        part, part_stats = count_corpus(
+            tok_file, vocab, merges, [corpus], backend=backend,
+            max_file_bytes=max_file_bytes, max_bytes_per_root=max_bytes_per_root)
+        if weight > 0.0:
+            for tid, n in part.items():
+                scaled = int(round(n * weight))
+                if scaled > 0:
+                    counts[tid] += scaled
+        count_stats["backend"] = part_stats["backend"]
+        for key in ("files", "bytes", "roots"):
+            count_stats[key] = int(count_stats[key]) + int(part_stats[key])
+    count_stats["tokens"] = sum(counts.values())
+    if weights:
+        count_stats["weights"] = weights  # type: ignore[assignment]
     ids = rank_muse_ids(id_to_token, vocab, merges, counts, static_n, ring_n)
     write_ids(out, ids)
     report: dict[str, object] = {
@@ -456,6 +487,25 @@ def self_test() -> int:
         corpus = root / "corpus"
         corpus.mkdir()
         (corpus / "sample.py").write_text("xy xy xy def def the.\n", encoding="utf-8")
+        large = corpus / "large.txt"
+        large.write_text("xy" * 64, encoding="utf-8")
+        truncated, trunc_stats = _read_corpus_texts([large], 32, 128)
+        _check("oversized corpus files are truncated rather than skipped", len(truncated) == 1 and
+               len(truncated[0]) == 32 and trunc_stats["bytes"] == 32, failed, passed)
+        unweighted, unweighted_report = build_file(tok_path, root / "unweighted.i32", [corpus], static_n=128, ring_n=128,
+                                                 backend="approx", vocab_size=0)
+        weighted, weighted_report = build_file(tok_path, root / "weighted.i32", [corpus], static_n=128, ring_n=128,
+                                               backend="approx", vocab_size=0, corpus_weights=[2.0])
+        _check("corpus weights scale counted frequency deterministically",
+               weighted_report["counting"]["tokens"] == 2 * unweighted_report["counting"]["tokens"] and
+               weighted == unweighted, failed, passed)
+        try:
+            build_file(tok_path, root / "badweights.i32", [corpus], static_n=128, ring_n=128,
+                       backend="approx", vocab_size=0, corpus_weights=[1.0, 2.0])
+            bad_weights = False
+        except MuseVocabMapError:
+            bad_weights = True
+        _check("misaligned corpus weights are rejected", bad_weights, failed, passed)
         out = root / "dflash_vocab_map.i32"
         report_path = root / "report.json"
         # Exercise file output and validation without depending on tokenizers.
@@ -486,6 +536,12 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--ring-n", type=int, default=_DEFAULT_RING_N, help="initial dynamic ring rows (default 4096)")
     ap.add_argument("--backend", choices=["auto", "exact", "approx"], default="auto",
                     help="exact uses optional tokenizers package; approx is stdlib byte-level BPE")
+    ap.add_argument("--max-file-bytes", type=int, default=_DEFAULT_MAX_FILE_BYTES,
+                    help="per-file truncation cap (default 2000000)")
+    ap.add_argument("--max-corpus-bytes-per-root", type=int, default=_DEFAULT_MAX_CORPUS_BYTES_PER_ROOT,
+                    help="per-corpus-root byte budget (default 32000000)")
+    ap.add_argument("--corpus-weight", type=float, action="append", default=[],
+                    help="frequency multiplier aligned with each --corpus; repeat once per corpus")
     ap.add_argument("--vocab-size", type=int, default=202048, help="fail closed unless tokenizer vocab has this size (0 disables)")
     ap.add_argument("--report-json", type=Path, default=None, help="optional reproducibility/coverage report")
     args = ap.parse_args(argv)
@@ -502,6 +558,9 @@ def main(argv: list[str] | None = None) -> int:
             backend=args.backend,
             vocab_size=args.vocab_size,
             report_json=args.report_json,
+            max_file_bytes=args.max_file_bytes,
+            max_bytes_per_root=args.max_corpus_bytes_per_root,
+            corpus_weights=args.corpus_weight or None,
         )
     except (MuseVocabMapError, base.VocabMapError) as exc:
         print(f"error: {exc}", file=sys.stderr)
