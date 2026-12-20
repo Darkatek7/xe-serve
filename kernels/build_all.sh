@@ -227,7 +227,7 @@ TARGETS = [
      151, True, None),
     ("qwen4_exl3_decode128", "qwen4_exl3.cl",
      "-cl-std=CL3.0 -cl-mad-enable -DEXL3_DECODE128_ONLY",
-     68, False, (
+     70, False, (
          "exl3_pair_",
          "exl3_input_had128_", "exl3_moe_input_had128_", "exl3_moe_silu_mul_had128_", "exl3_moe_weighted_reduce",
          "exl3_mul1_dense_dec_", "exl3_mul1_lmhead_dec_", "exl3_mul1_moe_dec_", "exl3_mul1_moe_pre32_f16_",
