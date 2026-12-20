@@ -27,7 +27,7 @@
 #include "qwen4_moe_route_dump.hpp"
 #include "qwen4_moe_tiers.hpp"
 #include "qwen4_multislot_dispatch.hpp"
-#include "qwen4_ngram.hpp"
+#include "qwen4_ple_table.hpp"
 #include "qwen4_lora.hpp"
 #include "qwen4_pp_split.hpp"
 #include "qwen4_prefix_cache.hpp"
@@ -434,7 +434,7 @@ public:
 
     // Host-resident embeddings (saves 1.02 GiB VRAM!) + Host-resident N-gram PLE table
     std::vector<uint16_t> h_embed_tokens_; // [vocab_size, 2048] BF16
-    Qwen4NgramTable ngram_table_;
+    Qwen4PleTable ngram_table_;
     std::vector<int32_t> token_history_;   // committed + active tokens for O(1) N-gram hashing
 
     // OpenCL Modules & Kernels

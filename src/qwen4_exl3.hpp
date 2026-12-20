@@ -367,6 +367,13 @@ struct Exl3Config {
         return meta;
     }
 
+    // Value-returning lookup used by loading paths that must honor the root-level embedded
+    // Flash-Next MTP contract when tensor_storage omits every mtp.* entry.
+    Exl3TensorMeta matrix_meta_with_mtp_fallback(const std::string& base) const {
+        if (const Exl3TensorMeta* m = find_matrix(base)) return *m;
+        return mtp_fallback_meta(base);
+    }
+
     const Exl3TensorMeta& require_exl3_mul1(const std::string& base) const {
         const Exl3TensorMeta* m = find(base);
         if (!m || !m->is_exl3) {
@@ -396,7 +403,13 @@ struct Exl3Config {
         const std::string lp = layer_prefix + ".mlp.experts.";
         for (int e = 0; e < E; ++e) {
             const std::string base = lp + std::to_string(e) + "." + suffix;
-            const auto& meta = require_exl3_mul1(base);
+            const Exl3TensorMeta meta = matrix_meta_with_mtp_fallback(base);
+            if (!meta.is_exl3) {
+                throw std::runtime_error("Fail-closed: EXL3 tensor_storage missing EXL3 entry for '" + base + "'");
+            }
+            if (meta.codebook != "mul1" || !exl3_valid_bits2(meta.bits2)) {
+                throw std::runtime_error("Fail-closed: unsupported EXL3 MoE metadata at '" + base + "'");
+            }
             if (e == 0) {
                 bits2_ref = meta.bits2;
             } else if (meta.bits2 != bits2_ref) {

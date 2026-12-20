@@ -11,6 +11,7 @@
 //   /tmp/test_qwen38_180b_exl3_loader_cpu
 
 #include "../src/qwen4_ngram_exl3.hpp"
+#include "../src/hardware_policy.hpp"
 
 #include <cstdio>
 #include <fstream>
@@ -104,6 +105,31 @@ int main() {
     Exl3TensorMeta mm = cfg.mtp_fallback_meta("mtp.layers.0.mlp.experts.0.down_proj");
     CHECK(mm.is_exl3 && mm.bits2 == 5 && mm.codebook == "mul1");
     CHECK(cfg.mtp_fallback_meta("model.language_model.layers.0.mlp.experts.0.down_proj").bits2 == 0);
+
+    using namespace xe2::hwpolicy;
+    auto topo180 = [](int gpus) {
+        Topology t;
+        t.cpu.isa = CpuIsa::Avx2Fma; t.cpu.logical_cores = 32; t.cpu.physical_cores = 16;
+        t.mem.total = t.mem.budget = t.mem.available = 64ULL << 30;
+        t.gpu.count = gpus; t.gpu.arch = "bmg_g31"; t.gpu.vram_bytes = 32ULL << 30;
+        t.gpu.pcie_gt_s = 16.0; t.gpu.pcie_width = 16; t.gpu.bcs_copy_engine = true;
+        return t;
+    };
+    auto prof180 = [](ModelFormat f, double gib) {
+        ModelProfile m;
+        m.model_type = "qwen4_exp"; m.format = f; m.moe = true; m.expert_offload = true;
+        m.weights_bytes = (uint64_t)(gib * (double)(1ULL << 30));
+        return m;
+    };
+    const Decision cold{};
+    const Recommendation ex1 = recommend(topo180(1), prof180(ModelFormat::Exl3Mul1, 41.55), cold);
+    CHECK(ex1.profile == "qwen38-flashnext-180b-32gb-cache");
+    CHECK(ex1.command.find("--moe-cache-slots auto") != std::string::npos && ex1.command.find("--moe-host-gb 40") != std::string::npos);
+    const Recommendation xb1 = recommend(topo180(1), prof180(ModelFormat::XeBit, 52.33), cold);
+    CHECK(xb1.profile == ex1.profile && xb1.quant == "XeBit3");
+    const Recommendation ex2 = recommend(topo180(2), prof180(ModelFormat::Exl3Mul1, 41.55), cold);
+    CHECK(ex2.profile == "qwen38-flashnext-180b-2gpu-pp" && ex2.command.find("--pp auto --devices all") != std::string::npos);
+    CHECK(ex2.command.find("--moe-cache-slots") == std::string::npos);
 
     std::printf("qwen38-180b-exl3-loader-cpu: PASS %d checks, FAIL %d\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
