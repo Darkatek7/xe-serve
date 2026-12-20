@@ -449,8 +449,10 @@ def main():
     ema = {n: q.detach().clone() for n, q in model.p.items()}
     ema_decay = 0.990
     t0 = time.time()
+    eval_init = None
     if eval_samples:
-        print("[eat-train] eval-init " + json.dumps(evaluate(model, lmhead, emb, eval_samples, args.context, dev)), flush=True)
+        eval_init = evaluate(model, lmhead, emb, eval_samples, args.context, dev)
+        print("[eat-train] eval-init " + json.dumps(eval_init), flush=True)
     for step in range(1, args.steps + 1):
         picks = rng.choice(len(samples), size=args.batch, replace=len(samples) < args.batch)
         batch = build_batch(samples, picks, args.context)
@@ -507,8 +509,9 @@ def main():
             (outdir / extra).write_bytes(src.read_bytes())
     meta = {
         "schema": "glimpse_eats64_finetune_v2", "steps": args.steps, "train_windows": len(samples),
-        "eval_windows": len(eval_samples), "eval_final": eval_final,
+        "eval_windows": len(eval_samples), "eval_initial": eval_init, "eval_final": eval_final,
         "lr": args.lr, "batch": args.batch, "context": args.context, "seconds": time.time() - t0,
+        "torch": torch.__version__, "device": str(dev), "export_tensors": len(export),
         "objective": "0.75*(0.70 sparse-Top64 full-vocab KL + 0.30 next-token CE), depth decay 0.88, W4A16-QAT STE, trust-region anchor",
         "ema_decay": None if args.no_ema else ema_decay,
         "traces": [str(x) for x in args.traces], "eval_traces": [str(x) for x in args.eval_traces],
