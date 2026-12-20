@@ -1243,7 +1243,7 @@ void Gemma4Engine::load_config_and_weights(const std::string& model_dir) {
             throw std::runtime_error("Gemma-4 E4B per-layer token table shape or dtype mismatch");
         }
         // Split by token ID so no allocation exceeds the device's single-buffer limit.
-        upload_ple_table(static_cast<const uint16_t*>(table.data));
+        upload_ple_table(reinterpret_cast<const uint16_t*>(table.data));
         ple_model_projection_ = upload_raw(l0_, st, pfx + ".per_layer_model_projection.weight", "BF16",
                                            (size_t)width * cfg_.hidden_size);
         ple_projection_norm_ = upload_raw(l0_, st, pfx + ".per_layer_projection_norm.weight", "BF16", P);
