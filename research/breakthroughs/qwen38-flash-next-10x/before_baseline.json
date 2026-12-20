@@ -1,0 +1,194 @@
+{
+  "engine": {
+    "kernel_pack": "v0.18.0",
+    "kernel_pack_sha256": "a2c1b5ecb1ae257c8dbd07b041f4f09b78d61fadfcd66452a2d7922be1df0314",
+    "version": "0.18.0"
+  },
+  "generated_utc": "2026-12-20T22:43:19Z",
+  "hardware": {
+    "cpu": "AMD Ryzen 7 5700X3D 8-Core Processor",
+    "cpu_isa": {
+      "amx": false,
+      "avx2": true,
+      "avx512": false
+    },
+    "gpus": "2 x Intel Arc Pro B70 (bmg_g31), 608 GB/s peak DRAM each",
+    "level_zero_visible_gib_per_gpu": 30.3,
+    "nvme_fio": null,
+    "pcie": "both GPU root links 16 GT/s x8 despite 32 GT/s x16 capability",
+    "pcie_roofline_gb_s_per_direction": 13.0,
+    "ram_gib": 60
+  },
+  "kernel_conformance": {
+    "device": 0,
+    "failed": 242,
+    "failures_by_section": {
+      "10 grouped verify family": 135,
+      "11 hyper-connection kernels at H = 2560": 104,
+      "13 QSA attention at GQA 8 / 12 / 16 (head passes)": 1,
+      "4 down_red": 2
+    },
+    "negative_control": {
+      "status": "pending_or_missing",
+      "tail": []
+    },
+    "passed": 980,
+    "status": "measured"
+  },
+  "known_before_limitations": [
+    "native EXL3 --pp 2 fails closed as unsupported",
+    "host CPU has no AVX-512 or AMX",
+    "180B checkpoint was absent from the lab disk, so live E2E uses the directed 35B engine proxy"
+  ],
+  "live_proxy_model": "Qwen4-35B-A3B-EXL3-4.17bpw (exact shared Qwen4Engine; not a 180B quality/performance substitute)",
+  "one_x_b70_vram_cap_sim": {
+    "status": "missing"
+  },
+  "privacy": "hostnames, usernames, local paths, and raw prompt-id command lines intentionally omitted",
+  "schema": "q38-t6-before-baseline-v1",
+  "two_x_b70": {
+    "derived_summaries": {
+      "pp2": {
+        "failed": 3,
+        "median_decode_h2d_mib_per_tok": null,
+        "median_decode_hit_pct": null,
+        "median_decode_misses_per_tok": null,
+        "median_decode_ms": null,
+        "median_decode_tok_s": null,
+        "median_load_s": null,
+        "median_mtp_accept_rate": null,
+        "median_mtp_tok_per_step": null,
+        "median_prefill_ms": null,
+        "median_prefill_tok_s": null,
+        "median_t3_reads_per_tok": null,
+        "median_wall_s": null,
+        "n": 3
+      },
+      "tp2": {
+        "failed": 0,
+        "median_decode_h2d_mib_per_tok": null,
+        "median_decode_hit_pct": null,
+        "median_decode_misses_per_tok": null,
+        "median_decode_ms": 1172.71,
+        "median_decode_tok_s": 108.3,
+        "median_load_s": 18.57,
+        "median_mtp_accept_rate": null,
+        "median_mtp_tok_per_step": null,
+        "median_prefill_ms": 438.69,
+        "median_prefill_tok_s": 9337.0,
+        "median_t3_reads_per_tok": null,
+        "median_wall_s": 42.627,
+        "n": 3
+      }
+    },
+    "devices": [
+      0,
+      1
+    ],
+    "model": "Qwen4-35B-A3B-EXL3-4.17bpw",
+    "prompt": {
+      "exact_tokens": 4096,
+      "method": "same exact-token natural-prose prompt as 1x 4K"
+    },
+    "regime": "2x B70, pp2 vs tp2, int8 KV, nvme PLE, no MTP (pp2 is the current no-MTP baseline; tp2 matched for parity)",
+    "runs": [
+      {
+        "arm": "pp2",
+        "depth": 4096,
+        "generated_chars": 0,
+        "generated_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "rc": 1,
+        "seed": 801,
+        "tag": "two_d4096_0_pp2_s801",
+        "wall_s": 11.697
+      },
+      {
+        "arm": "tp2",
+        "decode_ms": 1136.55,
+        "decode_steps": 127,
+        "decode_tok_s": 111.74,
+        "decode_tokens": 127,
+        "depth": 4096,
+        "generated_chars": 0,
+        "generated_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "load_s": 485.59,
+        "prefill_ms": 438.69,
+        "prefill_tok_s": 9337.0,
+        "prefill_tokens": 4096,
+        "rc": 0,
+        "seed": 801,
+        "tag": "two_d4096_1_tp2_s801",
+        "vram_cap_gib": 30.3,
+        "vram_total_gib": 12.26,
+        "wall_s": 796.819
+      },
+      {
+        "arm": "tp2",
+        "decode_ms": 1282.78,
+        "decode_steps": 127,
+        "decode_tok_s": 99.0,
+        "decode_tokens": 127,
+        "depth": 4096,
+        "generated_chars": 0,
+        "generated_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "load_s": 17.73,
+        "prefill_ms": 558.44,
+        "prefill_tok_s": 7334.8,
+        "prefill_tokens": 4096,
+        "rc": 0,
+        "seed": 802,
+        "tag": "two_d4096_2_tp2_s802",
+        "vram_cap_gib": 30.3,
+        "vram_total_gib": 12.26,
+        "wall_s": 42.627
+      },
+      {
+        "arm": "pp2",
+        "depth": 4096,
+        "generated_chars": 0,
+        "generated_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "rc": 1,
+        "seed": 802,
+        "tag": "two_d4096_3_pp2_s802",
+        "wall_s": 1.355
+      },
+      {
+        "arm": "pp2",
+        "depth": 4096,
+        "generated_chars": 0,
+        "generated_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "rc": 1,
+        "seed": 803,
+        "tag": "two_d4096_4_pp2_s803",
+        "wall_s": 1.349
+      },
+      {
+        "arm": "tp2",
+        "decode_ms": 1172.71,
+        "decode_steps": 127,
+        "decode_tok_s": 108.3,
+        "decode_tokens": 127,
+        "depth": 4096,
+        "generated_chars": 0,
+        "generated_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "load_s": 18.57,
+        "prefill_ms": 397.43,
+        "prefill_tok_s": 10306.2,
+        "prefill_tokens": 4096,
+        "rc": 0,
+        "seed": 803,
+        "tag": "two_d4096_5_tp2_s803",
+        "vram_cap_gib": 30.3,
+        "vram_total_gib": 12.26,
+        "wall_s": 42.323
+      }
+    ],
+    "sampling": {
+      "temperature": 1.0,
+      "top_k": 20,
+      "top_p": 0.95
+    },
+    "schema": "q38-t6-before-two-v1",
+    "summaries": {}
+  }
+}
