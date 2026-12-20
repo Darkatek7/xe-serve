@@ -3,6 +3,7 @@
 
 #include <span>
 #include "muse_glimmer_model.hpp"
+#include "muse_graph_replay.hpp"
 #include "env_flag.hpp"
 #include "exl3_dense_dec_sk.hpp"
 #include "llama_inkling2_exl3_helpers.hpp"
@@ -227,6 +228,8 @@ struct MuseDFlashRuntime {
     void* d_ctx_h = nullptr;       // [kMaxCtxChunk, D] BF16
     void* d_ctx_k = nullptr;       // [kMaxCtxChunk, H_kv_df * 128] BF16
     void* d_ctx_v = nullptr;       // [kMaxCtxChunk, H_kv_df * 128] BF16
+    void* d_ctx_qkv = nullptr;     // [kMaxCtxChunk, (Hq + 2*Hkv) * 128] BF16 (allocated iff any draft layer has fused_qkv)
+    size_t d_ctx_qkv_bytes = 0;
 
     void* d_blk_ids = nullptr;     // [B] int32
     int* h_blk_ids = nullptr;      // pinned [B] int32
@@ -839,6 +842,22 @@ struct MuseGlimmerModel::Impl {
     bool xmx_verify = false;   // XE_MG_XMX_VERIFY=1 legacy override (L2-Strip INT8 XMX M<=16 is now 0-ULP ndiff=0 ON by default!)
     bool use_bf16_act = false; // XE_MG_BF16_ACT=1 forces raw BF16-activation GEMV instead of exact QAT INT8a
     bool tp_bf16_prefill = false; // XE_MG_TP_BF16_PREFILL=1 forces BF16 P2P AllReduce during M>16 prefill instead of INT8
+    bool use_graph_replay = true; // XE_MUSE_GRAPH_REPLAY (default ON; =0 disables cleanly)
+    bool imm_dirty = false;       // true after eager work ran on rt->cmdlist_; drained before replay on rt->queue_
+    uint64_t scratch_epoch = 1;   // bumped on scratch reallocation so stale recorded CLs invalidate immediately
+    int* h_graph_tok = nullptr;   // pinned [1] int32 staged input for recorded M=1 decode
+
+    struct MuseRecordedM1Step {
+        ze_command_list_handle_t embed_cl = nullptr;
+        std::vector<ze_command_list_handle_t> pre_cl;   // [L] pos-independent QKV projections
+        std::vector<ze_command_list_handle_t> attn_cl;  // [L] reset+re-recorded per step (pos0-dependent kernels only)
+        std::vector<ze_command_list_handle_t> post_cl;  // [L] pos-independent splitkv_s2 + gate + o_proj + MLP + norm + tap
+        ze_command_list_handle_t head_cl = nullptr;     // final norm + optional lm_head + top64 + d2h
+        ze_event_pool_handle_t ev_pool = nullptr;       // GPU-only device events (strict inter-CL ordering)
+        std::vector<ze_event_handle_t> evs;
+        std::vector<ze_command_list_handle_t> submit_vec;
+    };
+    MuseDecodeGraphCache<MuseRecordedM1Step> m1_graph_cache;
 
     // Loaded zebin modules: 256-GRF (62 kernels + 1 symtab) + 128-GRF (55 lean 0-spill decode/verify kernels + 1 symtab)
     ze_module_handle_t mod256 = nullptr;
@@ -1120,6 +1139,8 @@ struct MuseGlimmerModel::Impl {
         if (scratch_rows > 0) {
             // Re-alloc larger scratch if a batch exceeds the initial 256-row decode/verify allocation.
             rt->sync();
+            invalidate_decode_graphs();
+            ++scratch_epoch;
             const size_t old = (size_t)scratch_rows;
             auto rel = [&](void*& p, size_t b) {
                 if (p) { rt->free_device(p, b); p = nullptr; }
@@ -1152,6 +1173,9 @@ struct MuseGlimmerModel::Impl {
             if (h_tok_ids) rt->free_host(h_tok_ids);
             h_tok_ids = static_cast<int*>(rt->alloc_host((size_t)need_tok_cap * sizeof(int32_t)));
             h_tok_ids_cap = need_tok_cap;
+        }
+        if (!h_graph_tok) {
+            h_graph_tok = static_cast<int*>(rt->alloc_host(sizeof(int32_t)));
         }
         d_res     = rt->alloc_device((size_t)cap * (size_t)D * sizeof(uint16_t));
         d_h       = rt->alloc_device((size_t)cap * (size_t)D * sizeof(uint16_t));
@@ -1795,6 +1819,7 @@ struct MuseGlimmerModel::Impl {
 
         df.ring_cap = df.cfg.sliding_window + 32;
         df.layers.resize((size_t)df.cfg.num_hidden_layers);
+        bool any_fused_qkv = false;
 
         const std::string lpfx = st.has("model.layers.0.input_layernorm.weight") ? "model.layers." : "layers.";
         for (int l = 0; l < df.cfg.num_hidden_layers; ++l) {
@@ -1839,6 +1864,7 @@ struct MuseGlimmerModel::Impl {
                                              Hkv * HD, D, 0, Hkv * HD, 0, D, weight_vram_bytes, df_ec);
             } else {
                 dl.fused_qkv = true;
+                any_fused_qkv = true;
                 dl.qkv_proj = load_muse_linear(*rt, st, stream, lp + "self_attn.qkv_proj", df.cfg.quant_format,
                                                (Hq + 2 * Hkv) * HD, D, 0, (Hq + 2 * Hkv) * HD, 0, D, weight_vram_bytes, df_ec);
             }
@@ -1888,6 +1914,10 @@ struct MuseGlimmerModel::Impl {
         df.d_ctx_h       = rt->alloc_device((size_t)C * (size_t)D * sizeof(uint16_t));
         df.d_ctx_k       = rt->alloc_device((size_t)C * (size_t)(Hkv * HD) * sizeof(uint16_t));
         df.d_ctx_v       = rt->alloc_device((size_t)C * (size_t)(Hkv * HD) * sizeof(uint16_t));
+        if (any_fused_qkv) {
+            df.d_ctx_qkv_bytes = (size_t)C * (size_t)((Hq + 2 * Hkv) * HD) * sizeof(uint16_t);
+            df.d_ctx_qkv = rt->alloc_device(df.d_ctx_qkv_bytes);
+        }
 
         df.d_blk_ids     = rt->alloc_device((size_t)B * sizeof(int32_t));
         df.h_blk_ids     = static_cast<int*>(rt->alloc_host((size_t)B * sizeof(int32_t)));
@@ -2325,6 +2355,13 @@ struct MuseGlimmerModel::Impl {
             rt->sync();
         }
 
+        return unpack_top64_pinned(nrows, out_argmax_rows, out_argmax_vals, out_topk_rows);
+    }
+
+    int unpack_top64_pinned(int nrows,
+                            std::vector<int>* out_argmax_rows,
+                            std::vector<float>* out_argmax_vals,
+                            std::vector<MuseGlimmerTopKRow>* out_topk_rows) {
         if (out_argmax_rows != nullptr) {
             out_argmax_rows->resize((size_t)nrows);
             if (out_argmax_vals) out_argmax_vals->resize((size_t)nrows);
@@ -2348,6 +2385,403 @@ struct MuseGlimmerModel::Impl {
         }
         last_argmax_v = h_top64_vals[(size_t)(nrows - 1) * 64ULL];
         return h_top64_ids[(size_t)(nrows - 1) * 64ULL] + v_off;
+    }
+
+    void destroy_m1_entry(MuseRecordedM1Step& e) {
+        if (rt) {
+            rt->destroy_recorded(e.embed_cl);
+            for (auto cl : e.pre_cl) rt->destroy_recorded(cl);
+            for (auto cl : e.attn_cl) rt->destroy_recorded(cl);
+            for (auto cl : e.post_cl) rt->destroy_recorded(cl);
+            rt->destroy_recorded(e.head_cl);
+        }
+        e.embed_cl = nullptr;
+        e.pre_cl.clear();
+        e.attn_cl.clear();
+        e.post_cl.clear();
+        e.head_cl = nullptr;
+        for (auto ev : e.evs) {
+            if (ev) zeEventDestroy(ev);
+        }
+        e.evs.clear();
+        if (e.ev_pool) {
+            zeEventPoolDestroy(e.ev_pool);
+            e.ev_pool = nullptr;
+        }
+        e.submit_vec.clear();
+    }
+
+    void invalidate_decode_graphs() {
+        if (rt) rt->sync_queue();
+        m1_graph_cache.invalidate_all();
+    }
+
+    MuseDecodeGraphKey make_m1_graph_key(bool skip_logits) const noexcept {
+        MuseDecodeGraphKey k;
+        k.batch_size = 1;
+        k.slot = 0;
+        k.bucket = muse_decode_split_bucket(32, 16);
+        k.scratch_rows = scratch_rows;
+        k.buf_epoch = scratch_epoch;
+        k.kv_q4 = (opt.kv_quant == MuseKvQuant::Q4) ? 1 : 0;
+        k.has_dflash = df.loaded ? 1 : 0;
+        k.is_last_stage = (lb == 0 && le == cfg.num_hidden_layers) ? 1 : 0;
+        k.skip_logits = skip_logits ? 1 : 0;
+        k.all_logits = 0;
+        k.use_xmx_bf16 = use_xmx_bf16 ? 1 : 0;
+        k.use_bf16_act = use_bf16_act ? 1 : 0;
+        k.xmx_verify = xmx_verify ? 1 : 0;
+        return k;
+    }
+
+    MuseDecodeReplayEligibility make_m1_replay_eligibility(int M, bool has_vision, bool has_io,
+                                                           bool has_abort, bool has_logits_out,
+                                                           bool ts_active) const noexcept {
+        MuseDecodeReplayEligibility e;
+        e.enabled = use_graph_replay;
+        e.batch_size = M;
+        e.slots = slots;
+        e.tp_size = opt.tp_size;
+        e.is_last_stage = (lb == 0 && le == cfg.num_hidden_layers);
+        e.has_vision = has_vision;
+        e.has_io = has_io;
+        e.has_abort_fn = has_abort;
+        e.has_logits_out = has_logits_out;
+        e.ts_active = ts_active;
+        return e;
+    }
+
+    // xe-hot-decode-begin
+    void enqueue_m1_embed_body() {
+        const int D = cfg.hidden_size;
+        rt->h2d(d_tok_ids, h_graph_tok, sizeof(int32_t));
+        launch_embed(d_tok_ids, d_res, 1, cfg.normalize_tok_embeddings);
+        if (n_taps > 0) {
+            capture_tap_if_needed(0, 1, nullptr);
+        }
+        if (!layers.empty()) {
+            rt->launch(k_centered_rmsnorm, 1, 1, 1, 256, 1, 1,
+                       d_res, layers[0].input_ln, d_h, 1, D, cfg.rms_norm_eps, 1);
+        }
+    }
+
+    void enqueue_m1_pre_attn_body(size_t idx, bool& h_i8_valid) {
+        const auto& lw = layers[idx];
+        const int l = lw.layer_idx;
+        const int D = cfg.hidden_size;
+        if (lw.fused_qkvg) {
+            launch_linear_bf16(lw.qkvg_proj, d_h, d_qkvg, 1, l, "qkvg_proj", h_i8_valid, false);
+            h_i8_valid = false;
+        } else {
+            const bool share_qkvg = (lw.q_proj.fmt == MuseQuantFormat::FRACTIONAL_Q4) && !use_xmx_bf16 &&
+                                    !use_bf16_act && (D % 256) == 0;
+            if (share_qkvg && !h_i8_valid) {
+                rt->launch(k_act_quant_i8, 1, 1, 1, 256, 1, 1,
+                           d_h, d_xi8, d_xsc, d_xgsum, 1, D);
+            }
+            launch_linear_bf16(lw.q_proj,    d_h, d_q,    1, l, "q_proj",    share_qkvg, false);
+            launch_linear_bf16(lw.k_proj,    d_h, d_k,    1, l, "k_proj",    share_qkvg, false);
+            launch_linear_bf16(lw.v_proj,    d_h, d_v,    1, l, "v_proj",    share_qkvg, false);
+            launch_linear_bf16(lw.gate_proj, d_h, d_gate, 1, l, "gate_proj", share_qkvg, false);
+            h_i8_valid = false;
+        }
+    }
+
+    void enqueue_m1_attn_pos_body(size_t idx, int start_pos) {
+        const auto& lw = layers[idx];
+        const int HD = cfg.head_dim;
+        const int q_dim = hq_local * HD;
+        const int kv_dim = hkv_local * HD;
+        const int qkvg_stride = 2 * q_dim + 2 * kv_dim;
+        const float attn_scale = 1.0f / std::sqrt((float)HD);
+        const int swa_win = lw.is_global ? 0 : cfg.sliding_window;
+        const int n_splits = lw.is_global ? 32 : 16;
+
+        if (lw.fused_qkvg) {
+            if (lw.kv_q4) {
+                rt->launch(k_qk_norm_kv_q4_qkvg, (uint32_t)(hq_local + hkv_local), 1, 1, 64, 1, 1,
+                           d_qkvg, d_q, lw.k_cache, lw.k_sc, lw.k_off, lw.v_cache, lw.v_sc, lw.v_off,
+                           1, hq_local, hkv_local, HD, qkvg_stride, start_pos, cfg.qk_scale_factor, cfg.rms_norm_eps);
+            } else {
+                rt->launch(k_qk_norm_rope_kv_qkvg_bf16, (uint32_t)(hq_local + hkv_local), 1, 1, 64, 1, 1,
+                           d_qkvg, d_q, lw.k_cache, lw.v_cache,
+                           1, hq_local, hkv_local, HD, qkvg_stride, start_pos, lw.ring_cap,
+                           lw.use_rope ? 1 : 0, lw.rope_theta, cfg.qk_scale_factor, cfg.rms_norm_eps);
+            }
+        } else {
+            if (lw.kv_q4) {
+                rt->launch(k_qk_norm_kv_q4, (uint32_t)(hq_local + hkv_local), 1, 1, 64, 1, 1,
+                           d_q, d_k, d_v, lw.k_cache, lw.k_sc, lw.k_off, lw.v_cache, lw.v_sc, lw.v_off,
+                           1, hq_local, hkv_local, HD, start_pos, cfg.qk_scale_factor, cfg.rms_norm_eps);
+            } else {
+                rt->launch(k_qk_norm_rope_kv_bf16, (uint32_t)(hq_local + hkv_local), 1, 1, 64, 1, 1,
+                           d_q, d_k, d_v, lw.k_cache, lw.v_cache,
+                           1, hq_local, hkv_local, HD, start_pos, lw.ring_cap,
+                           lw.use_rope ? 1 : 0, lw.rope_theta, cfg.qk_scale_factor, cfg.rms_norm_eps);
+            }
+        }
+
+        if (lw.kv_q4) {
+            rt->launch(k_gqa_splitkv_s1_q4, (uint32_t)hkv_local, (uint32_t)n_splits, 1u, 256, 1, 1,
+                       d_q, lw.k_cache, lw.k_sc, lw.k_off, lw.v_cache, lw.v_sc, lw.v_off,
+                       d_skv_m, d_skv_l, d_skv_o, 1, hq_local, hkv_local, start_pos, attn_scale, n_splits);
+        } else {
+            rt->launch(k_gqa_splitkv_s1_bf16, (uint32_t)hkv_local, (uint32_t)n_splits, 1u, 256, 1, 1,
+                       d_q, lw.k_cache, lw.v_cache, d_skv_m, d_skv_l, d_skv_o,
+                       1, hq_local, hkv_local, start_pos, lw.ring_cap, swa_win, attn_scale, n_splits);
+        }
+    }
+
+    void enqueue_m1_post_attn_body(size_t idx, bool& h_i8_valid) {
+        const auto& lw = layers[idx];
+        const int l = lw.layer_idx;
+        const int D = cfg.hidden_size;
+        const int HD = cfg.head_dim;
+        const int q_dim = hq_local * HD;
+        const int kv_dim = hkv_local * HD;
+        const int qkvg_stride = 2 * q_dim + 2 * kv_dim;
+        const int gate_off = q_dim + 2 * kv_dim;
+        const int n_splits = lw.is_global ? 32 : 16;
+
+        rt->launch(k_gqa_splitkv_s2, (uint32_t)hq_local, 1u, 1, 16, 1, 1,
+                   d_skv_m, d_skv_l, d_skv_o, d_attn_o, 1, hq_local, n_splits);
+
+        if (lw.fused_qkvg) {
+            rt->launch(k_attn_sigmoid_gate_strided, ceil_div_u32(q_dim, 256), 1, 1, 256, 1, 1,
+                       d_attn_o, d_qkvg, 1, q_dim, gate_off, qkvg_stride);
+        } else {
+            rt->launch(k_attn_sigmoid_gate, ceil_div_u32(q_dim, 256), 1, 1, 256, 1, 1,
+                       d_attn_o, d_gate, q_dim);
+        }
+        launch_linear_bf16(lw.o_proj, d_attn_o, d_sub_out, 1, l, "o_proj", false, false);
+
+        const bool next_mlp_i8 = !use_xmx_bf16 && !use_bf16_act && (D % 256) == 0 && (inter_local % 16) == 0 &&
+            (lw.fused_mlp_gu ? (lw.mlp_gu.fmt == MuseQuantFormat::FRACTIONAL_Q4)
+                             : (lw.mlp_gate.fmt == MuseQuantFormat::FRACTIONAL_Q4 &&
+                                lw.mlp_up.fmt == MuseQuantFormat::FRACTIONAL_Q4));
+        if (next_mlp_i8) {
+            rt->launch(k_post_add_pre_norm_quant_i8, 1, 1, 1, 256, 1, 1,
+                       d_res, d_sub_out, lw.post_attn_ln, lw.pre_ffn_ln, d_h,
+                       d_xi8, d_xsc, d_xgsum, 1, D, cfg.post_norm_eps, cfg.rms_norm_eps);
+            h_i8_valid = true;
+        } else {
+            rt->launch(k_post_add_pre_norm, 1, 1, 1, 256, 1, 1,
+                       d_res, d_sub_out, lw.post_attn_ln, lw.pre_ffn_ln, d_h,
+                       1, D, cfg.post_norm_eps, cfg.rms_norm_eps);
+            h_i8_valid = false;
+        }
+
+        if (lw.fused_mlp_gu) {
+            launch_linear_bf16(lw.mlp_gu, d_h, d_mlp_g, 1, l, "mlp_gu", h_i8_valid, false);
+            h_i8_valid = false;
+            const bool down_q4_i8 = !use_xmx_bf16 && !use_bf16_act &&
+                                    lw.mlp_down.fmt == MuseQuantFormat::FRACTIONAL_Q4 &&
+                                    (inter_local % 256) == 0 && (D % 16) == 0;
+            if (down_q4_i8) {
+                rt->launch(k_silu_mul_split_quant_i8, 1, 1, 1, 256, 1, 1,
+                           d_mlp_g, d_xi8, d_xsc, d_xgsum, 1, inter_local);
+                launch_linear_bf16(lw.mlp_down, d_mlp_act, d_sub_out, 1, l, "mlp_down", true, false);
+            } else {
+                rt->launch(k_silu_mul_split, ceil_div_u32(inter_local, 2048), 1, 1, 256, 1, 1,
+                           d_mlp_g, d_mlp_act, 1, inter_local);
+                launch_linear_bf16(lw.mlp_down, d_mlp_act, d_sub_out, 1, l, "mlp_down", false, false);
+            }
+        } else {
+            if (next_mlp_i8 && !h_i8_valid) {
+                rt->launch(k_act_quant_i8, 1, 1, 1, 256, 1, 1,
+                           d_h, d_xi8, d_xsc, d_xgsum, 1, D);
+            }
+            launch_linear_bf16(lw.mlp_gate, d_h, d_mlp_g, 1, l, "mlp_gate", next_mlp_i8, false);
+            launch_linear_bf16(lw.mlp_up,   d_h, d_mlp_u, 1, l, "mlp_up",   next_mlp_i8, false);
+            h_i8_valid = false;
+            rt->launch(k_silu_mul, ceil_div_u32(inter_local, 2048), 1, 1, 256, 1, 1,
+                       d_mlp_g, d_mlp_u, d_mlp_act, inter_local);
+            launch_linear_bf16(lw.mlp_down, d_mlp_act, d_sub_out, 1, l, "mlp_down", false, false);
+        }
+
+        if (idx + 1 < layers.size()) {
+            const auto& next_lw = layers[idx + 1];
+            const bool next_qkv_i8 = !use_xmx_bf16 && !use_bf16_act && (D % 256) == 0 &&
+                (next_lw.fused_qkvg ? (next_lw.qkvg_proj.fmt == MuseQuantFormat::FRACTIONAL_Q4 && (next_lw.qkvg_proj.N % 16) == 0)
+                                    : (next_lw.q_proj.fmt == MuseQuantFormat::FRACTIONAL_Q4 && (next_lw.q_proj.N % 16) == 0));
+            if (next_qkv_i8) {
+                rt->launch(k_post_add_pre_norm_quant_i8, 1, 1, 1, 256, 1, 1,
+                           d_res, d_sub_out, lw.post_ffn_ln, next_lw.input_ln, d_h,
+                           d_xi8, d_xsc, d_xgsum, 1, D, cfg.post_norm_eps, cfg.rms_norm_eps);
+                h_i8_valid = true;
+            } else {
+                rt->launch(k_post_add_pre_norm, 1, 1, 1, 256, 1, 1,
+                           d_res, d_sub_out, lw.post_ffn_ln, next_lw.input_ln, d_h,
+                           1, D, cfg.post_norm_eps, cfg.rms_norm_eps);
+                h_i8_valid = false;
+            }
+        } else {
+            rt->launch(k_post_add, 1, 1, 1, 256, 1, 1,
+                       d_res, d_sub_out, lw.post_ffn_ln, 1, D, cfg.post_norm_eps);
+            h_i8_valid = false;
+        }
+
+        if (n_taps > 0) {
+            capture_tap_if_needed(l + 1, 1, nullptr);
+        }
+    }
+
+    void enqueue_m1_head_body(bool skip_logits) {
+        const int D = cfg.hidden_size;
+        rt->launch(k_centered_rmsnorm, 1, 1, 1, 256, 1, 1,
+                   d_res, final_norm, d_h, 1, D, cfg.rms_norm_eps, 0);
+        if (skip_logits) return;
+        launch_lm_head_f32(d_h, d_logits, 1, (float)cfg.output_multiplier, cfg.final_logit_softcapping,
+                           /*allow_xmx=*/xmx_verify);
+        launch_top64_f32(d_logits, 1, v_local);
+        rt->d2h(h_top64_ids,  d_top64_ids,  64ULL * sizeof(int32_t));
+        rt->d2h(h_top64_vals, d_top64_vals, 64ULL * sizeof(float));
+    }
+    // xe-hot-decode-end
+
+    MuseRecordedM1Step record_m1_entry(bool skip_logits) {
+        MuseRecordedM1Step e;
+        const size_t L = layers.size();
+        const size_t n_evs = (L == 0) ? (skip_logits ? 0u : 1u) : (3u * L + (skip_logits ? 0u : 1u));
+        try {
+            if (n_evs > 0) {
+                ze_event_pool_desc_t pd{};
+                pd.stype = ZE_STRUCTURE_TYPE_EVENT_POOL_DESC;
+                pd.flags = 0; // device-only GPU events (zero host visibility overhead)
+                pd.count = static_cast<uint32_t>(n_evs);
+                ze_check(zeEventPoolCreate(rt->context_, &pd, 1, &rt->device_, &e.ev_pool),
+                         "zeEventPoolCreate(muse_m1)");
+                e.evs.resize(n_evs, nullptr);
+                for (size_t i = 0; i < n_evs; ++i) {
+                    ze_event_desc_t ed{};
+                    ed.stype = ZE_STRUCTURE_TYPE_EVENT_DESC;
+                    ed.index = static_cast<uint32_t>(i);
+                    ed.signal = ZE_EVENT_SCOPE_FLAG_DEVICE;
+                    ed.wait = ZE_EVENT_SCOPE_FLAG_DEVICE;
+                    ze_check(zeEventCreate(e.ev_pool, &ed, &e.evs[i]), "zeEventCreate(muse_m1)");
+                }
+            }
+
+            auto wait_and_reset = [&](ze_command_list_handle_t cl, ze_event_handle_t ev) {
+                ze_check(zeCommandListAppendBarrier(cl, nullptr, 1, &ev), "AppendBarrierWait(muse_m1)");
+                ze_check(zeCommandListAppendEventReset(cl, ev), "AppendEventReset(muse_m1)");
+            };
+            auto signal_done = [&](ze_command_list_handle_t cl, ze_event_handle_t ev) {
+                ze_check(zeCommandListAppendBarrier(cl, ev, 0, nullptr), "AppendBarrierSignal(muse_m1)");
+            };
+
+            // 1. Embed + optional tap0 + layer[0].input_ln
+            e.embed_cl = rt->begin_record();
+            enqueue_m1_embed_body();
+            if (n_evs > 0) signal_done(e.embed_cl, e.evs[0]);
+            rt->end_record(e.embed_cl);
+            e.submit_vec.push_back(e.embed_cl);
+
+            // 2. Per-layer triplets: static pre_cl -> dynamic attn_cl (pos0) -> static post_cl
+            e.pre_cl.resize(L, nullptr);
+            e.attn_cl.resize(L, nullptr);
+            e.post_cl.resize(L, nullptr);
+            bool h_i8_valid = false;
+            for (size_t idx = 0; idx < L; ++idx) {
+                const size_t ev_base = 3u * idx;
+                e.pre_cl[idx] = rt->begin_record();
+                wait_and_reset(e.pre_cl[idx], e.evs[ev_base + 0]);
+                enqueue_m1_pre_attn_body(idx, h_i8_valid);
+                signal_done(e.pre_cl[idx], e.evs[ev_base + 1]);
+                rt->end_record(e.pre_cl[idx]);
+                e.submit_vec.push_back(e.pre_cl[idx]);
+
+                // Create reusable dynamic CL shell for the 2 pos0-dependent kernels (reset per step).
+                e.attn_cl[idx] = rt->begin_record();
+                rt->end_record(e.attn_cl[idx]);
+                e.submit_vec.push_back(e.attn_cl[idx]);
+
+                e.post_cl[idx] = rt->begin_record();
+                wait_and_reset(e.post_cl[idx], e.evs[ev_base + 2]);
+                enqueue_m1_post_attn_body(idx, h_i8_valid);
+                if (idx + 1 < L || !skip_logits) {
+                    signal_done(e.post_cl[idx], e.evs[ev_base + 3]);
+                }
+                rt->end_record(e.post_cl[idx]);
+                e.submit_vec.push_back(e.post_cl[idx]);
+            }
+
+            // 3. Final norm + optional lm_head + top64 + pinned D2H
+            e.head_cl = rt->begin_record();
+            if (n_evs > 0) wait_and_reset(e.head_cl, e.evs[n_evs - 1]);
+            enqueue_m1_head_body(skip_logits);
+            rt->end_record(e.head_cl);
+            e.submit_vec.push_back(e.head_cl);
+            return e;
+        } catch (...) {
+            rt->abort_record();
+            destroy_m1_entry(e);
+            throw;
+        }
+    }
+
+    int run_m1_recorded(int32_t tok, int start_pos, bool skip_logits,
+                        std::vector<int>* out_argmax_rows,
+                        std::vector<float>* out_argmax_vals,
+                        std::vector<MuseGlimmerTopKRow>* out_topk_rows) {
+        if (start_pos < 0 || start_pos > opt.max_seq_len - 1) {
+            throw std::runtime_error("MuseGlimmer: sequence length " + std::to_string(int64_t(start_pos) + 1) +
+                                     " exceeds max_seq_len=" + std::to_string(opt.max_seq_len));
+        }
+        ensure_scratch(1);
+
+        const MuseDecodeGraphKey key = make_m1_graph_key(skip_logits);
+        MuseRecordedM1Step* entry = nullptr;
+        const MuseGraphPlan p = m1_graph_cache.plan(use_graph_replay, true, key, &entry);
+        if (p == MuseGraphPlan::Record) {
+            MuseRecordedM1Step fresh = record_m1_entry(skip_logits);
+            entry = &m1_graph_cache.store(key, std::move(fresh));
+        }
+        if (imm_dirty) {
+            rt->sync();
+            imm_dirty = false;
+        }
+
+        // Safe to update pinned input token: prior sync_queue() already finished.
+        *h_graph_tok = tok;
+
+        struct ActiveClGuard {
+            L0Runtime* rt;
+            ze_command_list_handle_t prev;
+            ~ActiveClGuard() noexcept { rt->active_cl_ = prev; }
+        };
+        const size_t L = layers.size();
+        for (size_t idx = 0; idx < L; ++idx) {
+            ze_command_list_handle_t cl = entry->attn_cl[idx];
+            ze_check(zeCommandListReset(cl), "zeCommandListReset(muse_m1_attn)");
+            const size_t ev_base = 3u * idx;
+            ze_event_handle_t ev_wait = entry->evs[ev_base + 1];
+            ze_event_handle_t ev_sig = entry->evs[ev_base + 2];
+            {
+                ActiveClGuard guard{rt, rt->active_cl_};
+                rt->active_cl_ = cl;
+                ze_check(zeCommandListAppendBarrier(cl, nullptr, 1, &ev_wait), "AppendBarrierWait(muse_m1_attn)");
+                ze_check(zeCommandListAppendEventReset(cl, ev_wait), "AppendEventReset(muse_m1_attn)");
+                enqueue_m1_attn_pos_body(idx, start_pos);
+                ze_check(zeCommandListAppendBarrier(cl, ev_sig, 0, nullptr), "AppendBarrierSignal(muse_m1_attn)");
+                ze_check(zeCommandListClose(cl), "zeCommandListClose(muse_m1_attn)");
+            }
+        }
+
+        ze_check(zeCommandQueueExecuteCommandLists(rt->queue_,
+                                                   static_cast<uint32_t>(entry->submit_vec.size()),
+                                                   entry->submit_vec.data(), nullptr),
+                 "zeCommandQueueExecuteCommandLists(muse_m1)");
+        ++rt->submit_seq_;
+        rt->sync_queue();
+
+        cur_pos = start_pos + 1;
+        if (df.loaded) {
+            df.last_tap_rows = 1;
+            df.last_tap_pos0 = start_pos;
+        }
+        if (skip_logits) return -1;
+        return unpack_top64_pinned(1, out_argmax_rows, out_argmax_vals, out_topk_rows);
     }
 
     // DFlash-2: project packed target taps -> context KV across all 5 draft layers.
@@ -2376,11 +2810,17 @@ struct MuseGlimmerModel::Impl {
                 launch_linear_bf16(dl.k_proj, df.d_ctx_h, df.d_ctx_k, n_rows, -1, "df_ctx_k", use_i8);
                 launch_linear_bf16(dl.v_proj, df.d_ctx_h, df.d_ctx_v, n_rows, -1, "df_ctx_v", use_i8);
             } else {
-                // Fused QKV fallback for context ingest: run full QKV and copy K, V slices.
+                // Fused QKV context ingest using pre-allocated d_ctx_qkv (zero per-layer alloc/sync/free).
+                if (n_rows > MuseDFlashRuntime::kMaxCtxChunk) {
+                    throw std::runtime_error("MuseDFlash: ingest chunk rows exceed kMaxCtxChunk");
+                }
                 const int Q = df.cfg.num_attention_heads * HD;
                 const int KV = Hkv * HD;
                 const int QKV = Q + 2 * KV;
-                void* tmp_qkv = (n_rows <= df.cfg.block_size) ? df.d_qkv : rt->alloc_device((size_t)n_rows * (size_t)QKV * 2);
+                void* tmp_qkv = (n_rows <= df.cfg.block_size) ? df.d_qkv : df.d_ctx_qkv;
+                if (!tmp_qkv) {
+                    throw std::runtime_error("MuseDFlash: pre-allocated d_ctx_qkv buffer missing");
+                }
                 launch_linear_bf16(dl.qkv_proj, df.d_ctx_h, tmp_qkv, n_rows, -1, "df_ctx_qkv", use_i8);
                 rt->d2d_2d(df.d_ctx_k, (size_t)KV * 2, 0,
                            static_cast<const uint8_t*>(tmp_qkv) + (size_t)Q * 2, (size_t)QKV * 2,
@@ -2388,10 +2828,6 @@ struct MuseGlimmerModel::Impl {
                 rt->d2d_2d(df.d_ctx_v, (size_t)KV * 2, 0,
                            static_cast<const uint8_t*>(tmp_qkv) + (size_t)(Q + KV) * 2, (size_t)QKV * 2,
                            (size_t)KV * 2, (size_t)n_rows);
-                if (tmp_qkv != df.d_qkv) {
-                    rt->sync();
-                    rt->free_device(tmp_qkv, (size_t)n_rows * (size_t)QKV * 2);
-                }
             }
             size_t off = 0;
             for (auto part : parts) {
@@ -2818,6 +3254,8 @@ MuseGlimmerModel::MuseGlimmerModel(const std::string& model_dir, const MuseGlimm
     d.xmx_verify   = env_flag_on("XE_MG_XMX_VERIFY");
     d.use_bf16_act    = env_flag_on("XE_MG_BF16_ACT");
     d.tp_bf16_prefill = env_flag_on("XE_MG_TP_BF16_PREFILL");
+    d.use_graph_replay = muse_graph_replay_enabled();
+    d.m1_graph_cache.set_destroy([&d](Impl::MuseRecordedM1Step& e) { d.destroy_m1_entry(e); });
 
     if (opt_.tp_size != 1 && opt_.tp_size != 2) {
         throw std::runtime_error("MuseGlimmer: tp_size must be 1 or 2");
@@ -2885,6 +3323,8 @@ MuseGlimmerModel::MuseGlimmerModel(L0Runtime& rt, const std::string& model_dir, 
     d.xmx_verify   = env_flag_on("XE_MG_XMX_VERIFY");
     d.use_bf16_act    = env_flag_on("XE_MG_BF16_ACT");
     d.tp_bf16_prefill = env_flag_on("XE_MG_TP_BF16_PREFILL");
+    d.use_graph_replay = muse_graph_replay_enabled();
+    d.m1_graph_cache.set_destroy([&d](Impl::MuseRecordedM1Step& e) { d.destroy_m1_entry(e); });
 
     if (opt_.tp_size != 1 && opt_.tp_size != 2) {
         throw std::runtime_error("MuseGlimmer: tp_size must be 1 or 2");
@@ -2927,7 +3367,13 @@ MuseGlimmerModel::MuseGlimmerModel(L0Runtime& rt, const std::string& model_dir, 
 }
 
 MuseGlimmerModel::~MuseGlimmerModel() {
-    if (rt_) rt_->sync();
+    if (rt_) {
+        rt_->sync();
+        rt_->sync_queue();
+    }
+    if (impl_) {
+        impl_->m1_graph_cache.invalidate_all();
+    }
 }
 
 int MuseGlimmerModel::forward(const std::vector<int32_t>& tokens, int start_pos, std::vector<float>* logits,
@@ -3050,6 +3496,13 @@ int MuseGlimmerModel::forward_stage(const std::vector<int32_t>& tokens, int star
     const int M = (int)tokens.size();
     const bool ts_all = env_flag_on("XE_MG_TS_ALL");
     const bool ts_active = rt_->ts_mbu_decode(M) || (ts_all && rt_->ts_enabled_);
+    const bool has_abort = (abort_fn != nullptr && static_cast<bool>(*abort_fn));
+    const auto elig = d.make_m1_replay_eligibility(
+        M, vision != nullptr && vision->active(), io != nullptr, has_abort, logits != nullptr, ts_active);
+    if (muse_can_use_m1_graph_replay(elig)) {
+        return d.run_m1_recorded(tokens[0], start_pos, skip_logits, nullptr, nullptr, nullptr);
+    }
+    d.imm_dirty = true;
     std::chrono::steady_clock::time_point ts_t0;
     if (ts_active) {
         rt_->ts_begin();
@@ -3071,6 +3524,13 @@ void MuseGlimmerModel::forward_argmax_rows(const std::vector<int32_t>& tokens, i
                                            std::vector<float>* out_vals) {
     auto& d = *impl_;
     const bool ts_active = env_flag_on("XE_MG_TS_ALL") && rt_->ts_enabled_;
+    const auto elig = d.make_m1_replay_eligibility(
+        (int)tokens.size(), false, io != nullptr, false, false, ts_active);
+    if (muse_can_use_m1_graph_replay(elig)) {
+        (void)d.run_m1_recorded(tokens[0], start_pos, false, &out_toks, out_vals, nullptr);
+        return;
+    }
+    d.imm_dirty = true;
     std::chrono::steady_clock::time_point ts_t0;
     if (ts_active) { rt_->ts_begin(); ts_t0 = std::chrono::steady_clock::now(); }
     auto completed = d.run_layers(tokens, start_pos, io, nullptr);
@@ -3088,6 +3548,14 @@ void MuseGlimmerModel::forward_topk(const std::vector<int32_t>& tokens, int star
                                     std::vector<MuseGlimmerTopKRow>& out_rows,
                                     const MuseGlimmerVisionContext* vision) {
     auto& d = *impl_;
+    const auto elig = d.make_m1_replay_eligibility(
+        (int)tokens.size(), vision != nullptr && vision->active(), io != nullptr, false, false,
+        rt_->ts_enabled_);
+    if (muse_can_use_m1_graph_replay(elig)) {
+        (void)d.run_m1_recorded(tokens[0], start_pos, false, nullptr, nullptr, &out_rows);
+        return;
+    }
+    d.imm_dirty = true;
     auto completed = d.run_layers(tokens, start_pos, io, nullptr, vision);
     (void)d.run_head_and_readback((int)tokens.size(), nullptr, all_rows, /*skip_logits=*/false,
                                   nullptr, nullptr, &out_rows);
@@ -3110,6 +3578,13 @@ int MuseGlimmerModel::decode_step(int32_t tok, int pos, std::vector<float>* logi
 void MuseGlimmerModel::decode_verify_block(const std::vector<int32_t>& tokens, int start_pos,
                                            std::vector<int>& out_argmax, std::vector<float>* all_logits) {
     auto& d = *impl_;
+    const auto elig = d.make_m1_replay_eligibility(
+        (int)tokens.size(), false, false, false, all_logits != nullptr, rt_->ts_enabled_);
+    if (muse_can_use_m1_graph_replay(elig)) {
+        (void)d.run_m1_recorded(tokens[0], start_pos, false, &out_argmax, nullptr, nullptr);
+        return;
+    }
+    d.imm_dirty = true;
     auto completed = d.run_layers(tokens, start_pos, nullptr, nullptr);
     (void)d.run_head_and_readback((int)tokens.size(), all_logits, /*all_logits=*/true, /*skip_logits=*/false,
                                   &out_argmax, nullptr, nullptr);
@@ -3296,18 +3771,21 @@ void MuseGlimmerModel::dflash_reset() {
 }
 void MuseGlimmerModel::dflash_ingest_last(int pos0, int n_rows, int row_offset) {
     if (impl_->slots > 1) throw std::logic_error("single-slot operation unavailable on batch model");
+    impl_->imm_dirty = true;
     impl_->dflash_ingest_last(pos0, n_rows, row_offset);
 }
 void MuseGlimmerModel::dflash_ingest_host_taps(int pos0, int n_rows,
                                                const std::vector<std::pair<int, std::vector<uint16_t>>>& taps_host,
                                                int row_offset) {
     if (impl_->slots > 1) throw std::logic_error("single-slot operation unavailable on batch model");
+    impl_->imm_dirty = true;
     impl_->dflash_ingest_host_taps(pos0, n_rows, taps_host, row_offset);
 }
 
 void MuseGlimmerModel::dflash_propose_shard(int anchor_tok, int anchor_pos, int k,
                                             std::vector<MuseGlimmerTopKRow>& out_unary_shards,
                                             std::vector<uint16_t>& out_mask_hidden) {
+    impl_->imm_dirty = true;
     impl_->dflash_propose_shard(anchor_tok, anchor_pos, k, out_unary_shards, out_mask_hidden);
 }
 
