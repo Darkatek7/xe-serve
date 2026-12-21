@@ -401,9 +401,9 @@ struct MuseDFlashL2Head {
         const auto t0 = std::chrono::steady_clock::now();
         mod = rt.load_module(kernel_dir, "xedraft_v2_l2_head",
                              "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt");
-        k_m8 = rt.get_kernel(mod, "xedraft_v2_head_w4_top16_m8");
-        k_m16 = rt.get_kernel(mod, "xedraft_v2_head_w4_top16_m16");
-        k_merge = rt.get_kernel(mod, "xedraft_v2_head_top16_merge_remap");
+        k_m8 = rt.get_kernel(mod, "muse_xedraft_v2_head_w4_top16_m8");
+        k_m16 = rt.get_kernel(mod, "muse_xedraft_v2_head_w4_top16_m16");
+        k_merge = rt.get_kernel(mod, "muse_xedraft_v2_head_top16_merge_remap");
 
         // Build static + initial ring token lists
         std::vector<int32_t> mapped;

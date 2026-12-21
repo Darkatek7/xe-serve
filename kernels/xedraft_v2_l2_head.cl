@@ -179,7 +179,7 @@ inline void xd2_w4_dot_block(
 // Outputs [M, n_chunks * 16] sorted per-chunk top-16 (val, compact_slot_idx).
 // ---------------------------------------------------------------------------
 __attribute__((intel_reqd_sub_group_size(16)))
-kernel void xedraft_v2_head_w4_top16_m8(
+kernel void muse_xedraft_v2_head_w4_top16_m8(
     global const ushort* restrict x,          // [M, K] BF16
     global const uint*   restrict w_static,   // [static_n/16, K/128, 16, 16] s4
     global const float*  restrict sc_static,  // [static_n/16, K/128, 16] FP32
@@ -221,7 +221,7 @@ kernel void xedraft_v2_head_w4_top16_m8(
 // Grid: (ceil((static_n + ring_n) / 128), 1, 1), Local: (128, 1, 1).
 // ---------------------------------------------------------------------------
 __attribute__((intel_reqd_sub_group_size(16)))
-kernel void xedraft_v2_head_w4_top16_m16(
+kernel void muse_xedraft_v2_head_w4_top16_m16(
     global const ushort* restrict x,          // [M, K] BF16 (M <= 16)
     global const uint*   restrict w_static,   // [static_n/16, K/128, 16, 16] s4
     global const float*  restrict sc_static,  // [static_n/16, K/128, 16] FP32
@@ -373,7 +373,7 @@ kernel void xedraft_v2_head_w4a4_top16_m16(
 // Grid: (1, M, 1), Local: (256, 1, 1) [16 SGs per output row].
 // ---------------------------------------------------------------------------
 __attribute__((intel_reqd_sub_group_size(16)))
-kernel void xedraft_v2_head_top16_merge_remap(
+kernel void muse_xedraft_v2_head_top16_merge_remap(
     global const float* restrict part_val,    // [M, n_chunks * 16]
     global const int*   restrict part_idx,    // [M, n_chunks * 16] (compact slots)
     global const int*   restrict ids_static,  // [static_n] compact -> vocab ID
