@@ -2657,7 +2657,10 @@ void Gemma4Engine::enqueue_step_body(int M, int ns_sliding, int ns_full,
                        d_o_out_, lw.post_attention_layernorm, d_hidden_, lw.post_attention_layernorm, 0,
                        lw.pre_ffn_norm, signs_by_k_.at(H), d_xi8_, d_sx_, H, cfg_.rms_norm_eps);
             project("mlp_gate_up", lw.mlp_gate_up, [&] { launch_dpas_preq(lw.mlp_gate_up, d_mlp_gu_, M); });
-            l0_.launch(k_gelu_mul_, (uint32_t)((cfg_.intermediate_size + 255) / 256), (uint32_t)M, 1, 256, 1, 1,
+            const uint32_t gelu_gx = ((cfg_.intermediate_size & 7) == 0)
+                ? (uint32_t)(((cfg_.intermediate_size >> 3) + 255) / 256)
+                : (uint32_t)((cfg_.intermediate_size + 255) / 256);
+            l0_.launch(k_gelu_mul_, gelu_gx, (uint32_t)M, 1, 256, 1, 1,
                        d_mlp_gu_, d_mlp_act_, cfg_.intermediate_size);
             project("mlp_down", lw.mlp_down, [&] { launch_dense_linear(lw.mlp_down, d_mlp_act_, d_mlp_out_, M, force_w4a8, m_inv); });
         } else {
@@ -2670,7 +2673,10 @@ void Gemma4Engine::enqueue_step_body(int M, int ns_sliding, int ns_full,
             l0_.launch(k_rmsnorm_, (uint32_t)M, 1, 1, 256, 1, 1,
                        d_hidden_, lw.pre_ffn_norm, d_norm_, H, cfg_.rms_norm_eps);
             project("mlp_gate_up", lw.mlp_gate_up, [&] { launch_dense_linear(lw.mlp_gate_up, d_norm_, d_mlp_gu_, M, force_w4a8, m_inv); });
-            l0_.launch(k_gelu_mul_, (uint32_t)((mlp_inter_stride_ + 255) / 256), (uint32_t)M, 1, 256, 1, 1,
+            const uint32_t gelu_gx = ((mlp_inter_stride_ & 7) == 0)
+                ? (uint32_t)(((mlp_inter_stride_ >> 3) + 255) / 256)
+                : (uint32_t)((mlp_inter_stride_ + 255) / 256);
+            l0_.launch(k_gelu_mul_, gelu_gx, (uint32_t)M, 1, 256, 1, 1,
                        d_mlp_gu_, d_mlp_act_, mlp_inter_stride_);
             project("mlp_down", lw.mlp_down, [&] { launch_dense_linear(lw.mlp_down, d_mlp_act_, d_mlp_out_, M, force_w4a8, m_inv); });
             }

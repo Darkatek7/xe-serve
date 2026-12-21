@@ -1529,19 +1529,35 @@ kernel void attn_gqa_bf16_stage2(
     if (d_iters > 1) dst[lid + 256] = f32_to_bf16(acc1 * inv_l);
 }
 
-// 7. GeLU-tanh gated multiply
+// 7. GeLU-tanh gated multiply (uint4 vectorized 8 BF16/thread when I % 8 == 0; scalar fallback otherwise)
 kernel void gelu_tanh_mul_bf16(
     global const ushort* restrict in_gu,
     global ushort* restrict out,
     const int I
 ) {
     int row = (int)get_group_id(1);
-    int i   = (int)get_global_id(0);
-    if (i >= I) return;
+    int tid = (int)get_global_id(0);
     long base = (long)row * (2 * I);
-    float g = bf16_to_f32(in_gu[base + i]);
-    float u = bf16_to_f32(in_gu[base + I + i]);
-    out[(long)row * I + i] = f32_to_bf16(gelu_tanh_f32(g) * u);
+    if ((I & 7) == 0) {
+        int chunks = I >> 3;
+        if (tid >= chunks) return;
+        global const uint4* gp = (global const uint4*)(in_gu + base);
+        global const uint4* up = (global const uint4*)(in_gu + base + I);
+        global uint4* op = (global uint4*)(out + (long)row * I);
+        float8 g = unpack_bf16_8(gp[tid]);
+        float8 u = unpack_bf16_8(up[tid]);
+        uint4 pk;
+        pk.x = (uint)f32_to_bf16(gelu_tanh_f32(g.s0) * u.s0) | ((uint)f32_to_bf16(gelu_tanh_f32(g.s1) * u.s1) << 16);
+        pk.y = (uint)f32_to_bf16(gelu_tanh_f32(g.s2) * u.s2) | ((uint)f32_to_bf16(gelu_tanh_f32(g.s3) * u.s3) << 16);
+        pk.z = (uint)f32_to_bf16(gelu_tanh_f32(g.s4) * u.s4) | ((uint)f32_to_bf16(gelu_tanh_f32(g.s5) * u.s5) << 16);
+        pk.w = (uint)f32_to_bf16(gelu_tanh_f32(g.s6) * u.s6) | ((uint)f32_to_bf16(gelu_tanh_f32(g.s7) * u.s7) << 16);
+        op[tid] = pk;
+        return;
+    }
+    if (tid >= I) return;
+    float g = bf16_to_f32(in_gu[base + tid]);
+    float u = bf16_to_f32(in_gu[base + I + tid]);
+    out[(long)row * I + tid] = f32_to_bf16(gelu_tanh_f32(g) * u);
 }
 
 inline float gemma4_bf16_dot(global const ushort* x, global const ushort* w, int H, int lane) {
@@ -6546,38 +6562,83 @@ kernel void attn_gqa_slm_bf16_d256(
         if (sg < G) {
             const int rem = s1 - (s0 + ti * 8);
             const int j_lim = (rem < 8) ? rem : 8;
-            for (int j = 0; j < j_lim; ++j) {
-                float dot = 0.0f;
-                {
-                    const uint4 k0 = k_slm[cur][j][lane];
-                    dot = fma(qv0.s0, as_float((k0.x & 0xFFFFu) << 16), dot);
-                    dot = fma(qv0.s1, as_float(k0.x & 0xFFFF0000u),      dot);
-                    dot = fma(qv0.s2, as_float((k0.y & 0xFFFFu) << 16), dot);
-                    dot = fma(qv0.s3, as_float(k0.y & 0xFFFF0000u),      dot);
-                    dot = fma(qv0.s4, as_float((k0.z & 0xFFFFu) << 16), dot);
-                    dot = fma(qv0.s5, as_float(k0.z & 0xFFFF0000u),      dot);
-                    dot = fma(qv0.s6, as_float((k0.w & 0xFFFFu) << 16), dot);
-                    dot = fma(qv0.s7, as_float(k0.w & 0xFFFF0000u),      dot);
+            if (j_lim == 8) {
+                float sc[8];
+                float tile_m = m_max;
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    float dot = 0.0f;
+                    {
+                        const uint4 k0 = k_slm[cur][j][lane];
+                        dot = fma(qv0.s0, as_float((k0.x & 0xFFFFu) << 16), dot);
+                        dot = fma(qv0.s1, as_float(k0.x & 0xFFFF0000u),      dot);
+                        dot = fma(qv0.s2, as_float((k0.y & 0xFFFFu) << 16), dot);
+                        dot = fma(qv0.s3, as_float(k0.y & 0xFFFF0000u),      dot);
+                        dot = fma(qv0.s4, as_float((k0.z & 0xFFFFu) << 16), dot);
+                        dot = fma(qv0.s5, as_float(k0.z & 0xFFFF0000u),      dot);
+                        dot = fma(qv0.s6, as_float((k0.w & 0xFFFFu) << 16), dot);
+                        dot = fma(qv0.s7, as_float(k0.w & 0xFFFF0000u),      dot);
+                    }
+                    {
+                        const uint4 k1 = k_slm[cur][j][16 + lane];
+                        dot = fma(qv1.s0, as_float((k1.x & 0xFFFFu) << 16), dot);
+                        dot = fma(qv1.s1, as_float(k1.x & 0xFFFF0000u),      dot);
+                        dot = fma(qv1.s2, as_float((k1.y & 0xFFFFu) << 16), dot);
+                        dot = fma(qv1.s3, as_float(k1.y & 0xFFFF0000u),      dot);
+                        dot = fma(qv1.s4, as_float((k1.z & 0xFFFFu) << 16), dot);
+                        dot = fma(qv1.s5, as_float(k1.z & 0xFFFF0000u),      dot);
+                        dot = fma(qv1.s6, as_float((k1.w & 0xFFFFu) << 16), dot);
+                        dot = fma(qv1.s7, as_float(k1.w & 0xFFFF0000u),      dot);
+                    }
+                    sc[j] = sub_group_reduce_add(dot);
+                    tile_m = fmax(tile_m, sc[j]);
                 }
-                {
-                    const uint4 k1 = k_slm[cur][j][16 + lane];
-                    dot = fma(qv1.s0, as_float((k1.x & 0xFFFFu) << 16), dot);
-                    dot = fma(qv1.s1, as_float(k1.x & 0xFFFF0000u),      dot);
-                    dot = fma(qv1.s2, as_float((k1.y & 0xFFFFu) << 16), dot);
-                    dot = fma(qv1.s3, as_float(k1.y & 0xFFFF0000u),      dot);
-                    dot = fma(qv1.s4, as_float((k1.z & 0xFFFFu) << 16), dot);
-                    dot = fma(qv1.s5, as_float(k1.z & 0xFFFF0000u),      dot);
-                    dot = fma(qv1.s6, as_float((k1.w & 0xFFFFu) << 16), dot);
-                    dot = fma(qv1.s7, as_float(k1.w & 0xFFFF0000u),      dot);
+                const float alpha = native_exp2((m_max - tile_m) * LOG2E);
+                l_sum *= alpha;
+                ov0 *= (float8)(alpha);
+                ov1 *= (float8)(alpha);
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    const float p = native_exp2((sc[j] - tile_m) * LOG2E);
+                    l_sum += p;
+                    ov0 = fma(unpack_bf16_8(v_slm[cur][j][lane]),      (float8)(p), ov0);
+                    ov1 = fma(unpack_bf16_8(v_slm[cur][j][16 + lane]), (float8)(p), ov1);
                 }
-                const float sc    = sub_group_reduce_add(dot);
-                const float new_m = fmax(m_max, sc);
-                const float alpha = native_exp2((m_max - new_m) * LOG2E);
-                const float beta  = native_exp2((sc - new_m) * LOG2E);
-                ov0   = fma(ov0, (float8)(alpha), unpack_bf16_8(v_slm[cur][j][lane]) * beta);
-                ov1   = fma(ov1, (float8)(alpha), unpack_bf16_8(v_slm[cur][j][16 + lane]) * beta);
-                l_sum = fma(l_sum, alpha, beta);
-                m_max = new_m;
+                m_max = tile_m;
+            } else {
+                for (int j = 0; j < j_lim; ++j) {
+                    float dot = 0.0f;
+                    {
+                        const uint4 k0 = k_slm[cur][j][lane];
+                        dot = fma(qv0.s0, as_float((k0.x & 0xFFFFu) << 16), dot);
+                        dot = fma(qv0.s1, as_float(k0.x & 0xFFFF0000u),      dot);
+                        dot = fma(qv0.s2, as_float((k0.y & 0xFFFFu) << 16), dot);
+                        dot = fma(qv0.s3, as_float(k0.y & 0xFFFF0000u),      dot);
+                        dot = fma(qv0.s4, as_float((k0.z & 0xFFFFu) << 16), dot);
+                        dot = fma(qv0.s5, as_float(k0.z & 0xFFFF0000u),      dot);
+                        dot = fma(qv0.s6, as_float((k0.w & 0xFFFFu) << 16), dot);
+                        dot = fma(qv0.s7, as_float(k0.w & 0xFFFF0000u),      dot);
+                    }
+                    {
+                        const uint4 k1 = k_slm[cur][j][16 + lane];
+                        dot = fma(qv1.s0, as_float((k1.x & 0xFFFFu) << 16), dot);
+                        dot = fma(qv1.s1, as_float(k1.x & 0xFFFF0000u),      dot);
+                        dot = fma(qv1.s2, as_float((k1.y & 0xFFFFu) << 16), dot);
+                        dot = fma(qv1.s3, as_float(k1.y & 0xFFFF0000u),      dot);
+                        dot = fma(qv1.s4, as_float((k1.z & 0xFFFFu) << 16), dot);
+                        dot = fma(qv1.s5, as_float(k1.z & 0xFFFF0000u),      dot);
+                        dot = fma(qv1.s6, as_float((k1.w & 0xFFFFu) << 16), dot);
+                        dot = fma(qv1.s7, as_float(k1.w & 0xFFFF0000u),      dot);
+                    }
+                    const float sc    = sub_group_reduce_add(dot);
+                    const float new_m = fmax(m_max, sc);
+                    const float alpha = native_exp2((m_max - new_m) * LOG2E);
+                    const float beta  = native_exp2((sc - new_m) * LOG2E);
+                    ov0   = fma(ov0, (float8)(alpha), unpack_bf16_8(v_slm[cur][j][lane]) * beta);
+                    ov1   = fma(ov1, (float8)(alpha), unpack_bf16_8(v_slm[cur][j][16 + lane]) * beta);
+                    l_sum = fma(l_sum, alpha, beta);
+                    m_max = new_m;
+                }
             }
         }
     }
@@ -6738,31 +6799,69 @@ kernel void attn_gqa_slm_bf16_d512(
         if (sg < G) {
             const int rem = s1 - (s0 + ti * bk);
             const int j_lim = (rem < bk) ? rem : bk;
-            for (int j = 0; j < j_lim; ++j) {
-                float dot = 0.0f;
+            if (j_lim == 8) {
+                float sc[8];
+                float tile_m = m_max;
                 #pragma unroll
-                for (int v = 0; v < 4; ++v) {
-                    const uint4 kp = k_slm[cur][j][v * 16 + lane];
-                    dot = fma(qv[v].s0, as_float((kp.x & 0xFFFFu) << 16), dot);
-                    dot = fma(qv[v].s1, as_float(kp.x & 0xFFFF0000u),      dot);
-                    dot = fma(qv[v].s2, as_float((kp.y & 0xFFFFu) << 16), dot);
-                    dot = fma(qv[v].s3, as_float(kp.y & 0xFFFF0000u),      dot);
-                    dot = fma(qv[v].s4, as_float((kp.z & 0xFFFFu) << 16), dot);
-                    dot = fma(qv[v].s5, as_float(kp.z & 0xFFFF0000u),      dot);
-                    dot = fma(qv[v].s6, as_float((kp.w & 0xFFFFu) << 16), dot);
-                    dot = fma(qv[v].s7, as_float(kp.w & 0xFFFF0000u),      dot);
+                for (int j = 0; j < 8; ++j) {
+                    float dot = 0.0f;
+                    #pragma unroll
+                    for (int v = 0; v < 4; ++v) {
+                        const uint4 kp = k_slm[cur][j][v * 16 + lane];
+                        dot = fma(qv[v].s0, as_float((kp.x & 0xFFFFu) << 16), dot);
+                        dot = fma(qv[v].s1, as_float(kp.x & 0xFFFF0000u),      dot);
+                        dot = fma(qv[v].s2, as_float((kp.y & 0xFFFFu) << 16), dot);
+                        dot = fma(qv[v].s3, as_float(kp.y & 0xFFFF0000u),      dot);
+                        dot = fma(qv[v].s4, as_float((kp.z & 0xFFFFu) << 16), dot);
+                        dot = fma(qv[v].s5, as_float(kp.z & 0xFFFF0000u),      dot);
+                        dot = fma(qv[v].s6, as_float((kp.w & 0xFFFFu) << 16), dot);
+                        dot = fma(qv[v].s7, as_float(kp.w & 0xFFFF0000u),      dot);
+                    }
+                    sc[j] = sub_group_reduce_add(dot);
+                    tile_m = fmax(tile_m, sc[j]);
                 }
-                const float sc    = sub_group_reduce_add(dot);
-                const float new_m = fmax(m_max, sc);
-                const float alpha = native_exp2((m_max - new_m) * LOG2E);
-                const float beta  = native_exp2((sc - new_m) * LOG2E);
+                const float alpha = native_exp2((m_max - tile_m) * LOG2E);
+                l_sum *= alpha;
                 #pragma unroll
-                for (int v = 0; v < 4; ++v) {
-                    const float8 vf = unpack_bf16_8(v_slm[cur][j][v * 16 + lane]);
-                    ov[v] = fma(ov[v], (float8)(alpha), vf * beta);
+                for (int v = 0; v < 4; ++v) ov[v] *= (float8)(alpha);
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    const float p = native_exp2((sc[j] - tile_m) * LOG2E);
+                    l_sum += p;
+                    const float8 pv = (float8)(p);
+                    #pragma unroll
+                    for (int v = 0; v < 4; ++v) {
+                        ov[v] = fma(unpack_bf16_8(v_slm[cur][j][v * 16 + lane]), pv, ov[v]);
+                    }
                 }
-                l_sum = fma(l_sum, alpha, beta);
-                m_max = new_m;
+                m_max = tile_m;
+            } else {
+                for (int j = 0; j < j_lim; ++j) {
+                    float dot = 0.0f;
+                    #pragma unroll
+                    for (int v = 0; v < 4; ++v) {
+                        const uint4 kp = k_slm[cur][j][v * 16 + lane];
+                        dot = fma(qv[v].s0, as_float((kp.x & 0xFFFFu) << 16), dot);
+                        dot = fma(qv[v].s1, as_float(kp.x & 0xFFFF0000u),      dot);
+                        dot = fma(qv[v].s2, as_float((kp.y & 0xFFFFu) << 16), dot);
+                        dot = fma(qv[v].s3, as_float(kp.y & 0xFFFF0000u),      dot);
+                        dot = fma(qv[v].s4, as_float((kp.z & 0xFFFFu) << 16), dot);
+                        dot = fma(qv[v].s5, as_float(kp.z & 0xFFFF0000u),      dot);
+                        dot = fma(qv[v].s6, as_float((kp.w & 0xFFFFu) << 16), dot);
+                        dot = fma(qv[v].s7, as_float(kp.w & 0xFFFF0000u),      dot);
+                    }
+                    const float sc    = sub_group_reduce_add(dot);
+                    const float new_m = fmax(m_max, sc);
+                    const float alpha = native_exp2((m_max - new_m) * LOG2E);
+                    const float beta  = native_exp2((sc - new_m) * LOG2E);
+                    #pragma unroll
+                    for (int v = 0; v < 4; ++v) {
+                        const float8 vf = unpack_bf16_8(v_slm[cur][j][v * 16 + lane]);
+                        ov[v] = fma(ov[v], (float8)(alpha), vf * beta);
+                    }
+                    l_sum = fma(l_sum, alpha, beta);
+                    m_max = new_m;
+                }
             }
         }
     }
@@ -7340,28 +7439,63 @@ kernel void attn_gqa_slm_bf16_shared_u_d512(
         barrier(CLK_LOCAL_MEM_FENCE);
 
         if (sg < gqa) {
-            for (int j = 0; j < j_lim; ++j) {
-                float psum = 0.0f;
-                psum = g4_dot8_acc(qv[1], unpack_bf16_8(u_slm[cur][j][1 * 16 + lane]), psum);
-                psum = g4_dot8_acc(qv[3], unpack_bf16_8(u_slm[cur][j][3 * 16 + lane]), psum);
-                if (lane < 8) {
-                    psum = g4_dot8_acc(qv[0], vload8((size_t)lane, &krot0_slm[cur][j][0]), psum);
-                    psum = g4_dot8_acc(qv[2], vload8((size_t)lane, &krot2_slm[cur][j][0]), psum);
-                } else {
-                    psum = g4_dot8_acc(qv[0], unpack_bf16_8(u_slm[cur][j][0 * 16 + lane]), psum);
-                    psum = g4_dot8_acc(qv[2], unpack_bf16_8(u_slm[cur][j][2 * 16 + lane]), psum);
+            if (j_lim == 8) {
+                float sc[8];
+                float tile_m = m_max;
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    float psum = 0.0f;
+                    psum = g4_dot8_acc(qv[1], unpack_bf16_8(u_slm[cur][j][1 * 16 + lane]), psum);
+                    psum = g4_dot8_acc(qv[3], unpack_bf16_8(u_slm[cur][j][3 * 16 + lane]), psum);
+                    if (lane < 8) {
+                        psum = g4_dot8_acc(qv[0], vload8((size_t)lane, &krot0_slm[cur][j][0]), psum);
+                        psum = g4_dot8_acc(qv[2], vload8((size_t)lane, &krot2_slm[cur][j][0]), psum);
+                    } else {
+                        psum = g4_dot8_acc(qv[0], unpack_bf16_8(u_slm[cur][j][0 * 16 + lane]), psum);
+                        psum = g4_dot8_acc(qv[2], unpack_bf16_8(u_slm[cur][j][2 * 16 + lane]), psum);
+                    }
+                    sc[j] = sub_group_reduce_add(psum);
+                    if (sc[j] > tile_m) tile_m = sc[j];
                 }
+                const float alpha = (m_max > -1e29f) ? native_exp2((m_max - tile_m) * LOG2E) : 0.0f;
+                l_sum *= alpha;
+                #pragma unroll
+                for (int v = 0; v < 4; ++v) ov[v] *= (float8)(alpha);
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    const float p = native_exp2((sc[j] - tile_m) * LOG2E);
+                    l_sum += p;
+                    const float8 pv = (float8)(p);
+                    #pragma unroll
+                    for (int v = 0; v < 4; ++v) {
+                        ov[v] = fma(pv, unpack_bf16_8(u_slm[cur][j][v * 16 + lane]), ov[v]);
+                    }
+                }
+                m_max = tile_m;
+            } else {
+                for (int j = 0; j < j_lim; ++j) {
+                    float psum = 0.0f;
+                    psum = g4_dot8_acc(qv[1], unpack_bf16_8(u_slm[cur][j][1 * 16 + lane]), psum);
+                    psum = g4_dot8_acc(qv[3], unpack_bf16_8(u_slm[cur][j][3 * 16 + lane]), psum);
+                    if (lane < 8) {
+                        psum = g4_dot8_acc(qv[0], vload8((size_t)lane, &krot0_slm[cur][j][0]), psum);
+                        psum = g4_dot8_acc(qv[2], vload8((size_t)lane, &krot2_slm[cur][j][0]), psum);
+                    } else {
+                        psum = g4_dot8_acc(qv[0], unpack_bf16_8(u_slm[cur][j][0 * 16 + lane]), psum);
+                        psum = g4_dot8_acc(qv[2], unpack_bf16_8(u_slm[cur][j][2 * 16 + lane]), psum);
+                    }
 
-                const float score = sub_group_reduce_add(psum);
-                const float m_new = (score > m_max) ? score : m_max;
-                const float alpha = (m_max > -1e29f) ? native_exp2((m_max - m_new) * LOG2E) : 0.0f;
-                const float p     = native_exp2((score - m_new) * LOG2E);
-                l_sum = l_sum * alpha + p;
-                m_max = m_new;
+                    const float score = sub_group_reduce_add(psum);
+                    const float m_new = (score > m_max) ? score : m_max;
+                    const float alpha = (m_max > -1e29f) ? native_exp2((m_max - m_new) * LOG2E) : 0.0f;
+                    const float p     = native_exp2((score - m_new) * LOG2E);
+                    l_sum = l_sum * alpha + p;
+                    m_max = m_new;
 
-                const float8 pv = (float8)(p);
-                for (int v = 0; v < 4; ++v) {
-                    ov[v] = fma(pv, unpack_bf16_8(u_slm[cur][j][v * 16 + lane]), ov[v] * alpha);
+                    const float8 pv = (float8)(p);
+                    for (int v = 0; v < 4; ++v) {
+                        ov[v] = fma(pv, unpack_bf16_8(u_slm[cur][j][v * 16 + lane]), ov[v] * alpha);
+                    }
                 }
             }
         }
@@ -7561,29 +7695,65 @@ kernel void attn_gqa_slm_int8_shared_u_d512(
         barrier(CLK_LOCAL_MEM_FENCE);
 
         if (sg < gqa) {
-            for (int j = 0; j < j_lim; ++j) {
-                const float us = us_slm[cur][j];
-                float psum = 0.0f;
-                psum = g4_dot8_acc(qv[1], unpack_bf16_8(u_slm[cur][j][1 * 16 + lane]), psum);
-                psum = g4_dot8_acc(qv[3], unpack_bf16_8(u_slm[cur][j][3 * 16 + lane]), psum);
-                if (lane < 8) {
-                    psum = g4_dot8_acc(qv[0], vload8((size_t)lane, &krot0_slm[cur][j][0]), psum);
-                    psum = g4_dot8_acc(qv[2], vload8((size_t)lane, &krot2_slm[cur][j][0]), psum);
-                } else {
-                    psum = g4_dot8_acc(qv[0], unpack_bf16_8(u_slm[cur][j][0 * 16 + lane]), psum);
-                    psum = g4_dot8_acc(qv[2], unpack_bf16_8(u_slm[cur][j][2 * 16 + lane]), psum);
+            if (j_lim == 8) {
+                float sc[8];
+                float tile_m = m_max;
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    const float us = us_slm[cur][j];
+                    float psum = 0.0f;
+                    psum = g4_dot8_acc(qv[1], unpack_bf16_8(u_slm[cur][j][1 * 16 + lane]), psum);
+                    psum = g4_dot8_acc(qv[3], unpack_bf16_8(u_slm[cur][j][3 * 16 + lane]), psum);
+                    if (lane < 8) {
+                        psum = g4_dot8_acc(qv[0], vload8((size_t)lane, &krot0_slm[cur][j][0]), psum);
+                        psum = g4_dot8_acc(qv[2], vload8((size_t)lane, &krot2_slm[cur][j][0]), psum);
+                    } else {
+                        psum = g4_dot8_acc(qv[0], unpack_bf16_8(u_slm[cur][j][0 * 16 + lane]), psum);
+                        psum = g4_dot8_acc(qv[2], unpack_bf16_8(u_slm[cur][j][2 * 16 + lane]), psum);
+                    }
+                    sc[j] = sub_group_reduce_add(psum) * us;
+                    if (sc[j] > tile_m) tile_m = sc[j];
                 }
+                const float alpha = (m_max > -1e29f) ? native_exp2((m_max - tile_m) * LOG2E) : 0.0f;
+                l_sum *= alpha;
+                #pragma unroll
+                for (int v = 0; v < 4; ++v) ov[v] *= (float8)(alpha);
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    const float p = native_exp2((sc[j] - tile_m) * LOG2E);
+                    l_sum += p;
+                    const float8 pv = (float8)(p * us_slm[cur][j]);
+                    #pragma unroll
+                    for (int v = 0; v < 4; ++v) {
+                        ov[v] = fma(pv, unpack_bf16_8(u_slm[cur][j][v * 16 + lane]), ov[v]);
+                    }
+                }
+                m_max = tile_m;
+            } else {
+                for (int j = 0; j < j_lim; ++j) {
+                    const float us = us_slm[cur][j];
+                    float psum = 0.0f;
+                    psum = g4_dot8_acc(qv[1], unpack_bf16_8(u_slm[cur][j][1 * 16 + lane]), psum);
+                    psum = g4_dot8_acc(qv[3], unpack_bf16_8(u_slm[cur][j][3 * 16 + lane]), psum);
+                    if (lane < 8) {
+                        psum = g4_dot8_acc(qv[0], vload8((size_t)lane, &krot0_slm[cur][j][0]), psum);
+                        psum = g4_dot8_acc(qv[2], vload8((size_t)lane, &krot2_slm[cur][j][0]), psum);
+                    } else {
+                        psum = g4_dot8_acc(qv[0], unpack_bf16_8(u_slm[cur][j][0 * 16 + lane]), psum);
+                        psum = g4_dot8_acc(qv[2], unpack_bf16_8(u_slm[cur][j][2 * 16 + lane]), psum);
+                    }
 
-                const float score = sub_group_reduce_add(psum) * us;
-                const float m_new = (score > m_max) ? score : m_max;
-                const float alpha = (m_max > -1e29f) ? native_exp2((m_max - m_new) * LOG2E) : 0.0f;
-                const float p     = native_exp2((score - m_new) * LOG2E);
-                l_sum = l_sum * alpha + p;
-                m_max = m_new;
+                    const float score = sub_group_reduce_add(psum) * us;
+                    const float m_new = (score > m_max) ? score : m_max;
+                    const float alpha = (m_max > -1e29f) ? native_exp2((m_max - m_new) * LOG2E) : 0.0f;
+                    const float p     = native_exp2((score - m_new) * LOG2E);
+                    l_sum = l_sum * alpha + p;
+                    m_max = m_new;
 
-                const float8 pv = (float8)(p * us);
-                for (int v = 0; v < 4; ++v) {
-                    ov[v] = fma(pv, unpack_bf16_8(u_slm[cur][j][v * 16 + lane]), ov[v] * alpha);
+                    const float8 pv = (float8)(p * us);
+                    for (int v = 0; v < 4; ++v) {
+                        ov[v] = fma(pv, unpack_bf16_8(u_slm[cur][j][v * 16 + lane]), ov[v] * alpha);
+                    }
                 }
             }
         }

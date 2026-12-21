@@ -14,21 +14,25 @@
 #ifdef Q3_GDN_CORE_BF16S
 #define Q3_SSTATE_T ushort
 #define Q3_GDN_CORE_NAME qwen3_gdn_decode_core_m1_bf16s
+#define Q3_SSTATE_LOAD q3_sstate_load_bf16s
+#define Q3_SSTATE_STORE q3_sstate_store_bf16s
 // State row access of the bf16s build: one 256 B BF16 block per sub-group row, widened to FP32.
-inline float8 q3_sstate_load(global const ushort* p) {
+inline float8 q3_sstate_load_bf16s(global const ushort* p) {
     return unpack_bf16_8(as_uint4(intel_sub_group_block_read_us8(p)));
 }
-inline void q3_sstate_store(global ushort* p, float8 s) {
+inline void q3_sstate_store_bf16s(global ushort* p, float8 s) {
     intel_sub_group_block_write_us8(p, intel_convert_bfloat168_as_ushort8(s));
 }
 #else
 #define Q3_SSTATE_T float
 #define Q3_GDN_CORE_NAME qwen3_gdn_decode_core_m1
+#define Q3_SSTATE_LOAD q3_sstate_load_f32
+#define Q3_SSTATE_STORE q3_sstate_store_f32
 // State row access of the FP32 build: one 512 B block per sub-group row.
-inline float8 q3_sstate_load(global const float* p) {
+inline float8 q3_sstate_load_f32(global const float* p) {
     return as_float8(intel_sub_group_block_read8((global const uint*)p));
 }
-inline void q3_sstate_store(global float* p, float8 s) {
+inline void q3_sstate_store_f32(global float* p, float8 s) {
     intel_sub_group_block_write8((global uint*)p, as_uint8(s));
 }
 #endif
@@ -179,10 +183,10 @@ kernel void Q3_GDN_CORE_NAME(
         global Q3_SSTATE_T* sp1 = S_state + ((long)hv * 128 + v0 + 1) * 128;
         global Q3_SSTATE_T* sp2 = S_state + ((long)hv * 128 + v0 + 2) * 128;
         global Q3_SSTATE_T* sp3 = S_state + ((long)hv * 128 + v0 + 3) * 128;
-        float8 s0 = q3_sstate_load(sp0);
-        float8 s1 = q3_sstate_load(sp1);
-        float8 s2 = q3_sstate_load(sp2);
-        float8 s3 = q3_sstate_load(sp3);
+        float8 s0 = Q3_SSTATE_LOAD(sp0);
+        float8 s1 = Q3_SSTATE_LOAD(sp1);
+        float8 s2 = Q3_SSTATE_LOAD(sp2);
+        float8 s3 = Q3_SSTATE_LOAD(sp3);
         const float a_log_v = A_log[hv];
         const float dt_b    = dt_bias[hv];
 
@@ -249,10 +253,10 @@ kernel void Q3_GDN_CORE_NAME(
             o_slm[v0 + 3] = bf16_to_f32(f32_to_bf16(o3));
         }
         if (commit_state) {
-            q3_sstate_store(sp0, s0);
-            q3_sstate_store(sp1, s1);
-            q3_sstate_store(sp2, s2);
-            q3_sstate_store(sp3, s3);
+            Q3_SSTATE_STORE(sp0, s0);
+            Q3_SSTATE_STORE(sp1, s1);
+            Q3_SSTATE_STORE(sp2, s2);
+            Q3_SSTATE_STORE(sp3, s3);
         }
     }
     barrier(CLK_LOCAL_MEM_FENCE);
@@ -282,3 +286,5 @@ kernel void Q3_GDN_CORE_NAME(
 
 #undef Q3_SSTATE_T
 #undef Q3_GDN_CORE_NAME
+#undef Q3_SSTATE_LOAD
+#undef Q3_SSTATE_STORE
