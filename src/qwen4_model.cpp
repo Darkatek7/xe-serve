@@ -13,7 +13,11 @@
 #include "qwen4_adaptive_k.hpp"
 #include "qwen4_exl3_mtp.hpp"
 #include <algorithm>
+#include <atomic>
 #include <chrono>
+#if defined(__x86_64__) || defined(_M_X64)
+#include <immintrin.h>
+#endif
 #include <cmath>
 #include <set>
 #include <cstdio>
@@ -1440,12 +1444,22 @@ static std::string exl3_ensure_pack_file(const SafetensorsStore& st, const std::
 static void* upload_exl3_unpacked_bf16(L0Runtime& l0, const SafetensorsStore& st, const Exl3Config& ecfg,
                                        const std::string& prefix, int K, int N, bool fold_had128 = false) {
     const auto& tv_tr = st.get(prefix + ".trellis");
-    if (tv_tr.dtype != "I16" || tv_tr.shape.size() != 3) {
+    if (tv_tr.dtype != "I16" || tv_tr.shape.size() != 3 ||
+        tv_tr.shape[0] != K / 16 || tv_tr.shape[1] != N / 16) {
         throw std::runtime_error("Fail-closed EXL3 aux trellis shape/dtype for " + prefix);
     }
-    const int bits2 = exl3_mtp_shape_bits2(ecfg, prefix, (int)tv_tr.shape[2]);
-    if (tv_tr.shape[0] != K / 16 || tv_tr.shape[1] != N / 16 || tv_tr.shape[2] != 8 * bits2) {
-        throw std::runtime_error("Fail-closed EXL3 aux trellis shape/dtype for " + prefix);
+    const int bits2 = exl3_resolve_aux_bits2(ecfg, prefix, (int)tv_tr.shape[2]);
+    if (!ecfg.find_matrix(prefix)) {
+        const auto& tv_mul = st.get(prefix + ".mul1");
+        uint32_t mul_val = 0;
+        if ((tv_mul.dtype != "I32" && tv_mul.dtype != "U32") || tv_mul.nbytes != 4) {
+            throw std::runtime_error("Fail-closed EXL3 aux mul1 dtype/size mismatch for " + prefix);
+        }
+        std::memcpy(&mul_val, tv_mul.data, sizeof(mul_val));
+        if (mul_val != kExl3Mul1Const) {
+            throw std::runtime_error("Fail-closed EXL3 aux codebook multiplier mismatch for " + prefix +
+                                     " (only 'mul1' 0x83DCD12D is supported)");
+        }
     }
     auto suh_h = exl3_read_f16_vec(st, prefix + ".suh", (size_t)K);
     auto svh_h = exl3_read_f16_vec(st, prefix + ".svh", (size_t)N);
@@ -2381,6 +2395,7 @@ Qwen4Engine::~Qwen4Engine() {
     stop_upload_worker();
     if (l0_.dma_fault_poisoned_) return;
     destroy_offload_replay_graphs();
+    if (h_route_ts_) { l0_.free_host(h_route_ts_); h_route_ts_ = nullptr; }
     if (offload_ev_pool_) {
         for (int i = 0; i < 2; ++i) {
             if (offload_ev_sh_[i]) { zeEventDestroy(offload_ev_sh_[i]); offload_ev_sh_[i] = nullptr; }
@@ -6168,6 +6183,18 @@ void Qwen4Engine::launch_exl3_linear(const Q4Linear& lin, void* x, void* out, in
     const int apply_h128 = 1;
     if (M == 1 && lin.exl3_parts.size() == 2 &&
         exl3_dec_pair_m1(l0_, exl3_sk_, lin.exl3_parts[0], lin.exl3_parts[1], x, out, lin.N)) return;
+    if (use_dec && lin.exl3_parts.size() == 3 &&
+        lin.exl3_parts[0].bits2 == 8 && lin.exl3_parts[1].bits2 == 8 && lin.exl3_parts[2].bits2 == 8 &&
+        lin.exl3_parts[0].col_offset == 0 &&
+        lin.exl3_parts[1].col_offset == lin.exl3_parts[0].N &&
+        lin.exl3_parts[2].col_offset == lin.exl3_parts[0].N + lin.exl3_parts[1].N &&
+        lin.N == lin.exl3_parts[0].N + lin.exl3_parts[1].N + lin.exl3_parts[2].N &&
+        exl3_pair_b8_launch(l0_, exl3_sk_, lin.exl3_parts[0], &lin.exl3_parts[1],
+                            x, d_exl3_a_f16_, exl3_a_f16_elems_ * sizeof(uint16_t),
+                            out, static_cast<uint16_t*>(out) + lin.exl3_parts[0].N,
+                            M, apply_h128, /*cat_out=*/true,
+                            &lin.exl3_parts[2],
+                            static_cast<uint16_t*>(out) + lin.exl3_parts[0].N + lin.exl3_parts[1].N)) return;
     if (use_dec && lin.exl3_parts.size() == 2 &&
         lin.exl3_parts[0].bits2 == 8 && lin.exl3_parts[1].bits2 == 8 &&
         lin.exl3_parts[0].col_offset == 0 &&
@@ -6211,7 +6238,7 @@ void Qwen4Engine::launch_exl3_linear(const Q4Linear& lin, void* x, void* out, in
             // For narrow b8 projections with balanced 3-way K splits (e.g. out_proj/o_proj K=6144/3072, N=2560),
             // hoisted-Asum sk=3 avoids the 2:1 SG imbalance of sk=8/sk=4 and keeps M=1..16 bit-exact (ndiff = 0).
             const bool use_sk3_b8 = (part.bits2 == 8 && !multi_part && exl3_sk_.pair_b8_enabled &&
-                                     exl3_sk_.pair_rot_asum != nullptr && exl3_sk_.sk_b8_ha != nullptr &&
+                                     exl3_sk_.pair_rot_asum_mwg != nullptr && exl3_sk_.sk_b8_ha != nullptr &&
                                      exl3_sk_.reduce != nullptr && exl3_sk_.pair_asum != nullptr &&
                                      (part.N / 128) < exl3_sk_.target_wgs &&
                                      (part.K % 1536) == 0 && (part.K / 128) >= 24 &&
@@ -6219,10 +6246,11 @@ void Qwen4Engine::launch_exl3_linear(const Q4Linear& lin, void* x, void* out, in
                                      exl3_dec_sk_part_bytes(3, M, part.N) <= exl3_dec_sk_max_part_bytes(exl3_sk_.target_wgs));
             if (use_sk3_b8) {
                 const uint32_t n_wg = (uint32_t)((part.N + 127) / 128);
-                l0_.launch(exl3_sk_.pair_rot_asum, (uint32_t)M, 1u, 1u, 512u, 1u, 1u,
-                           x, part.suh, part.suh, d_exl3_a_f16_, exl3_sk_.pair_asum, M, part.K);
+                const int n_part = exl3_rot_asum_n_part(part.K);
+                l0_.launch(exl3_sk_.pair_rot_asum_mwg, (uint32_t)n_part, (uint32_t)M, 1u, 16u, 1u, 1u,
+                           x, part.suh, part.suh, part.suh, d_exl3_a_f16_, exl3_sk_.pair_asum, M, part.K);
                 l0_.launch(exl3_sk_.sk_b8_ha, n_wg, 3u, 1u, 512u, 1u, 1u,
-                           d_exl3_a_f16_, exl3_sk_.pair_asum, part.w_pack, exl3_sk_.part, M, part.N, part.K, apply_h128);
+                           d_exl3_a_f16_, exl3_sk_.pair_asum, part.w_pack, exl3_sk_.part, M, part.N, part.K, apply_h128, n_part);
                 l0_.launch(exl3_sk_.reduce, n_wg, (uint32_t)M, 1u, 128u, 1u, 1u,
                            exl3_sk_.part, part.svh, dst, M, part.N, 3, apply_h128);
             } else {
@@ -8151,7 +8179,7 @@ void Qwen4Engine::launch_moe(const Q4LayerWeights& lw, void* x, void* out, int M
             l0_.sync();
             if (cnt_val != 0u) throw std::runtime_error("Fail-closed: fused E512 top-10 router left router counter non-zero (" + std::to_string(cnt_val) + ")");
         }
-        if (will_group) {
+        if (will_group && !(mc && M <= step_decode_rows_ && !fold_sh_cand)) {
             l0_.launch(exl3_grp_m32 ? k_moe_group_m32_ : (m16_grp ? k_moe_group_m16_ : k_moe_group_m8_),
                        1, 1, 1, (uint32_t)gs, 1, 1, d_topk_ids_, d_moe_grp_, P, cfg_.num_experts, cfg_.top_k);
         }
@@ -8179,7 +8207,7 @@ void Qwen4Engine::launch_moe(const Q4LayerWeights& lw, void* x, void* out, int M
             }
             l0_.launch(k_router_gen_, (uint32_t)M, 1, 1, 256, 1, 1,
                        d_router_logits_, d_topk_ids_, d_topk_w_, d_sh_gate_, cfg_.num_experts, cfg_.top_k);
-            if (will_group) {
+            if (will_group && !(mc && M <= step_decode_rows_ && !fold_sh_cand)) {
                 l0_.launch(exl3_grp_m32 ? k_moe_group_m32_ : (m16_grp ? k_moe_group_m16_ : k_moe_group_m8_),
                            1, 1, 1, (uint32_t)gs, 1, 1, d_topk_ids_, d_moe_grp_, P, cfg_.num_experts, cfg_.top_k);
             }
@@ -8872,9 +8900,15 @@ std::string Qwen4Engine::moe_cache_summary() const {
         const double dec_bytes = (double)(s.bytes_h2d - s.bytes_h2d_pre);
         const double toks = (double)std::max<uint64_t>(s.dec_tokens, 1);
         std::snprintf(rb, sizeof(rb),
-            "\n[moe-route] order=%s route-syncs=%llu (overlapped %llu) route-wait %.1f ms (%.1f us/sync) | decode H2D %.2f MiB/token | %llu copy cmds",
+            "\n[moe-route] order=%s route-syncs=%llu (overlapped %llu) route-wait %.1f ms (%.1f us/sync) "
+            "[spin=%uus usm=%d | plan %.1f ms (%.1f us) issue %.1f ms (%.1f us) slot_h2d %.1f ms (%.1f us)] | "
+            "decode H2D %.2f MiB/token | %llu copy cmds",
             moe_route_overlap_ ? "overlap" : "blocking", (unsigned long long)s.route_syncs, (unsigned long long)s.route_overlapped,
-            s.route_ms, s.route_syncs > 0 ? 1000.0 * s.route_ms / (double)s.route_syncs : 0.0,
+            s.route_dec_ms, s.route_syncs > 0 ? 1000.0 * s.route_dec_ms / (double)s.route_syncs : 0.0,
+            moe_route_spin_us_, moe_route_usm_flag_ ? 1 : 0,
+            s.route_plan_ms, s.route_syncs > 0 ? 1000.0 * s.route_plan_ms / (double)s.route_syncs : 0.0,
+            s.route_issue_ms, s.route_syncs > 0 ? 1000.0 * s.route_issue_ms / (double)s.route_syncs : 0.0,
+            s.route_slot_h2d_ms, s.route_syncs > 0 ? 1000.0 * s.route_slot_h2d_ms / (double)s.route_syncs : 0.0,
             dec_bytes / toks / 1048576.0, (unsigned long long)s.copy_cmds);
         out += rb;
     }
@@ -9601,6 +9635,18 @@ void Qwen4Engine::init_moe_cache() {
         std::fprintf(stderr, "[moe-cache] no copy-only engine on this device: expert uploads run on the compute list (no overlap)\n");
     }
     moe_route_overlap_ = q4_moe_route_parse_switch("XE_MOE_ROUTE_OVERLAP", std::getenv("XE_MOE_ROUTE_OVERLAP"), true);
+    if (env_flag_on("XE_NO_ROUTE_SPIN_WAIT")) {
+        moe_route_spin_us_ = 0;
+    } else if (const char* e = std::getenv("XE_ROUTE_SPIN_US")) {
+        const long v = std::strtol(e, nullptr, 10);
+        if (v < 0 || v > 20000) throw std::runtime_error("XE_ROUTE_SPIN_US must be in [0, 20000]");
+        moe_route_spin_us_ = (uint32_t)v;
+    }
+    moe_route_usm_flag_ = env_flag_on("XE_ROUTE_USM_FLAG");
+    if (moe_route_usm_flag_ && !h_route_ts_) {
+        h_route_ts_ = static_cast<uint64_t*>(l0_.alloc_host_cached(64, 64));
+        *h_route_ts_ = 0;
+    }
     if (moe_ext_) {
         const MoeBcsRouteIn bcs_in{moe_ext_->bcs1_req, l0_.has_copy_engine(), l0_.has_dual_copy_engine()};
         moe_ext_->bcs1 = moe_use_bcs1(bcs_in);
@@ -10825,6 +10871,11 @@ void Qwen4Engine::moe_cache_route_begin(const Q4LayerWeights& lw, int M, bool cp
     }
     l0_.event_host_reset(moe_ev_route(l0_));   // the previous layer's wait on this event retired before our router ran
     l0_.ccs_barrier_signal(moe_ev_route(l0_));
+    if (moe_route_usm_flag_ && h_route_ts_) {
+        std::atomic_ref<uint64_t>(*h_route_ts_).store(0u, std::memory_order_release);
+        ze_check(zeCommandListAppendWriteGlobalTimestamp(l0_.active_cl_, h_route_ts_, nullptr, 0, nullptr),
+                 "zeCommandListAppendWriteGlobalTimestamp(route)");
+    }
 }
 
 // Overlapped order, part 2 (after the shared expert is queued): wait for the readback event only, then plan.
@@ -10834,7 +10885,25 @@ void Qwen4Engine::moe_cache_route_finish(const Q4LayerWeights& lw, int M, bool c
     using clk = std::chrono::steady_clock;
     const auto t0 = clk::now();
     moe_route_phase_.finish();
-    l0_.event_host_sync(moe_ev_route(l0_));
+    if (moe_route_usm_flag_ && h_route_ts_ && moe_route_spin_us_ > 0) {
+        const auto spin_lim = std::chrono::microseconds(moe_route_spin_us_);
+        bool done = false;
+        for (;;) {
+            for (int i = 0; i < 64; ++i) {
+                if (std::atomic_ref<uint64_t>(*h_route_ts_).load(std::memory_order_acquire) != 0u) {
+                    done = true;
+                    break;
+                }
+#if defined(__x86_64__) || defined(_M_X64)
+                _mm_pause();
+#endif
+            }
+            if (done || (clk::now() - t0) >= spin_lim) break;
+        }
+        if (!done) l0_.event_host_sync_spin(moe_ev_route(l0_), 0);
+    } else {
+        l0_.event_host_sync_spin(moe_ev_route(l0_), moe_route_spin_us_);
+    }
     ++moe_stats_.route_overlapped;
     moe_cache_plan_decode(lw, M, /*defer_loads=*/false, cpu_cold, t0, clk::now());
 }
@@ -10859,6 +10928,7 @@ void Qwen4Engine::moe_cache_plan_decode(const Q4LayerWeights& lw, int M, bool de
     MoeDecodePlan plan;
     std::array<uint8_t, MoeDecodePlan::kMaxPairs> skip_pair{};
     bool used_cpu_cold = false;
+    auto t_plan_end = t1, t_issue_begin = t1, t_issue_end = t1, t_slot_end = t1;
     try {
     if (moe_canary_base_ >= 0) {   // >4 GiB canary: every expert e is already in slot base + e
         plan.n_pairs = P;
@@ -11005,11 +11075,19 @@ void Qwen4Engine::moe_cache_plan_decode(const Q4LayerWeights& lw, int M, bool de
     }
     if (lw.moe_layer == 0) { ++moe_stats_.dec_steps; moe_stats_.dec_tokens += (uint64_t)M; }
 
+    t_plan_end = clk::now();
+    t_issue_begin = t_plan_end;
+    t_issue_end = t_plan_end;
+    t_slot_end = t_plan_end;
     if (upload_slots_bcs) {
         l0_.event_host_reset(moe_ev_load(l0_, 0));
+        t_issue_begin = clk::now();
         if (!plan.loads.empty()) moe_cache_issue_decode_loads(mc, plan.loads, /*signal_last=*/false);
+        t_issue_end = clk::now();
         l0_.h2d_bcs(d_slot_ids_, h_slot_ids_, (size_t)P * sizeof(int), moe_ev_load(l0_, 0));
+        t_slot_end = clk::now();
     } else {
+        t_issue_begin = clk::now();
         if (!plan.loads.empty()) {
             if (defer_loads) {
                 if (moe_deferred_idx_ >= 0) throw std::logic_error("moe_cache_route: deferred loads already pending");
@@ -11019,14 +11097,21 @@ void Qwen4Engine::moe_cache_plan_decode(const Q4LayerWeights& lw, int M, bool de
                 moe_cache_issue_decode_loads(mc, plan.loads);
             }
         }
+        t_issue_end = clk::now();
         l0_.h2d(d_slot_ids_, h_slot_ids_, (size_t)P * sizeof(int));
+        t_slot_end = clk::now();
     }
     } catch (...) {
         moe_cache_rollback_on_error();
         throw;
     }
     const auto t2 = clk::now();
-    moe_stats_.route_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
+    const double wait_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    moe_stats_.route_ms += wait_ms;
+    moe_stats_.route_dec_ms += wait_ms;
+    moe_stats_.route_plan_ms += std::chrono::duration<double, std::milli>(t_plan_end - t1).count();
+    moe_stats_.route_issue_ms += std::chrono::duration<double, std::milli>(t_issue_end - t_issue_begin).count();
+    moe_stats_.route_slot_h2d_ms += std::chrono::duration<double, std::milli>(t_slot_end - t_issue_end).count();
     moe_stats_.stage_ms += std::chrono::duration<double, std::milli>(t2 - t1).count();
 }
 
@@ -13644,9 +13729,10 @@ void Qwen4Engine::enqueue_step_body(int M, int bucket, bool compute_lm_head, boo
                 else           launch_linear(lw.gdn_out_proj, d_gdn_y_, out, M);
             } else if (use_gdn_fast_m8_ && M >= 1 && M <= 8 && !has_gdn_out_lora && !has_gdn_ab_lora && !disable_gdn_fused_m1 && !disable_bf16_fast_gdn &&
                        k_gdn_core_m8_ != nullptr && (H & 127) == 0 && H >= 2048 && ab_stride <= 128 &&
-                       env_switch("XE_GDN_FUSED_M8", false)) {
+                       !env_flag_on("XE_NO_GDN_FUSED_M8") &&
+                       (M >= 5 || env_switch("XE_GDN_FUSED_M8", false))) {
                 const bool g_is_i8_had = q4_is_i8_tier(lw.gdn_out_proj) && lw.gdn_out_proj.had_block == 128;
-                const bool g_use_had = (g_is_i8_had || ((!use_dpas_m1_ || use_xmx_dense_) && lw.gdn_out_proj.bits == 4)) &&
+                const bool g_use_had = !lw.gdn_out_proj.is_exl3 && (g_is_i8_had || ((!use_dpas_m1_ || use_xmx_dense_) && lw.gdn_out_proj.bits == 4)) &&
                                        (Hv * 128) == lw.gdn_out_proj.K && !env_flag_on("XE_NO_D1B");
                 void* gsigns = g_use_had ? (lw.gdn_out_proj.signs ? lw.gdn_out_proj.signs : signs_by_k_.at(lw.gdn_out_proj.K)) : nullptr;
                 void* gy_dst = g_use_had ? d_dense_x_rot_ : d_gdn_y_;
@@ -14156,7 +14242,7 @@ bool Qwen4Engine::execute_offload_replay_step(int M, int bucket, bool is_verify,
         l0_.submit_recorded(entry.spine_cls[(size_t)l]);
         const auto t0 = std::chrono::steady_clock::now();
         moe_cache_begin_forward(lw, M);
-        l0_.event_host_sync(ev_route);
+        l0_.event_host_sync_spin(ev_route, moe_route_spin_us_);
         ++moe_stats_.route_overlapped;
         l0_.event_host_reset(offload_ev_done_[p]);
         moe_cache_plan_decode(lw, M, /*defer_loads=*/false, /*cpu_cold=*/false, t0, std::chrono::steady_clock::now(),
@@ -18402,8 +18488,13 @@ Qwen4PPGroup::Qwen4PPGroup(const std::vector<int>& device_indices, bool force_sp
         throw std::runtime_error("Fail-closed: --pp checkpoint layer count (" + std::to_string(bounds_.back()) +
                                  ") does not match config num_hidden_layers (" + std::to_string(cfg_.num_layers) + ")");
     }
-    cfg_.has_mtp = ranks_.back()->cfg_.has_mtp;
+    pp_engine_graph_capable_.resize(ranks_.size());
+    for (size_t s = 0; s < ranks_.size(); ++s) pp_engine_graph_capable_[s] = ranks_[s]->use_graph_replay_;
+    // High-level engine entry points (verify/commit and final-stage MTP) remain immediate-mode in a pipeline exactly
+    // as they were before PP replay. The PP replay path records enqueue_step_body directly and uses the captured
+    // construction-time capability bits above only as eligibility veto bits.
     for (auto& rk : ranks_) rk->use_graph_replay_ = false;
+    cfg_.has_mtp = ranks_.back()->cfg_.has_mtp;
     if (cfg_.has_mtp) {
         std::fprintf(stderr, "[Qwen4-PP%d] Final-stage MTP enabled on stage %d (device %d)\n",
                      pp_size_, pp_size_ - 1, device_indices.back());
@@ -18418,6 +18509,7 @@ Qwen4PPGroup::Qwen4PPGroup(const std::vector<int>& device_indices, bool force_sp
     } else {
         h_hop_ = l0s_[0]->alloc_host(hop_max, 64);
     }
+    if (!env_flag_on("XE_NO_PP_REPLAY")) init_pp_replay_events();
     {
         double mean1 = 0, min1 = 0, meanM = 0, minM = 0;
         const int Mbig = std::min(ranks_[0]->max_batch_, 512);
@@ -18441,6 +18533,8 @@ Qwen4PPGroup::Qwen4PPGroup(const std::vector<int>& device_indices, bool force_sp
 }
 
 Qwen4PPGroup::~Qwen4PPGroup() {
+    clear_pp_replay_graphs();
+    destroy_pp_replay_events();
     ranks_.clear();
     if (h_hop_ && !l0s_.empty() && l0s_[0]) {
         try { l0s_[0]->free_host(h_hop_); } catch (...) {}
@@ -18448,6 +18542,163 @@ Qwen4PPGroup::~Qwen4PPGroup() {
     }
     for (int s = (int)l0s_.size() - 1; s >= 0; --s) l0s_[(size_t)s].reset();
     l0s_.clear();
+}
+
+void Qwen4PPGroup::init_pp_replay_events() noexcept {
+    if (pp_size_ < 2 || pp_replay_events_ready_ || l0s_.empty() || !l0s_[0]) return;
+    ze_event_pool_desc_t pd{};
+    pd.stype = ZE_STRUCTURE_TYPE_EVENT_POOL_DESC;
+    pd.flags = ZE_EVENT_POOL_FLAG_HOST_VISIBLE;
+    pd.count = (uint32_t)(pp_size_ - 1);
+    // A zero device count makes the pool visible to every device in the shared context. Each boundary event is
+    // reset on the host only after the previous replay step has drained, then signaled once by the upstream stage.
+    if (zeEventPoolCreate(l0s_[0]->context_, &pd, 0, nullptr, &pp_replay_event_pool_) != ZE_RESULT_SUCCESS) return;
+    pp_replay_events_.assign((size_t)(pp_size_ - 1), nullptr);
+    for (int i = 0; i + 1 < pp_size_; ++i) {
+        ze_event_desc_t ed{};
+        ed.stype = ZE_STRUCTURE_TYPE_EVENT_DESC;
+        ed.index = (uint32_t)i;
+        ed.signal = ZE_EVENT_SCOPE_FLAG_HOST | ZE_EVENT_SCOPE_FLAG_DEVICE;
+        ed.wait = ZE_EVENT_SCOPE_FLAG_HOST | ZE_EVENT_SCOPE_FLAG_DEVICE;
+        if (zeEventCreate(pp_replay_event_pool_, &ed, &pp_replay_events_[(size_t)i]) != ZE_RESULT_SUCCESS) {
+            for (ze_event_handle_t ev : pp_replay_events_) if (ev) zeEventDestroy(ev);
+            pp_replay_events_.clear();
+            zeEventPoolDestroy(pp_replay_event_pool_);
+            pp_replay_event_pool_ = nullptr;
+            return;
+        }
+    }
+    pp_replay_events_ready_ = true;
+}
+
+void Qwen4PPGroup::reset_pp_replay_events() {
+    if (!pp_replay_events_ready_) return;
+    for (ze_event_handle_t ev : pp_replay_events_) l0s_[0]->event_host_reset(ev);
+}
+
+void Qwen4PPGroup::clear_pp_replay_graphs() noexcept {
+    if (pp_replay_graphs_.empty()) return;
+    bool drained = true;
+    for (auto& rt : l0s_) {
+        if (!rt) continue;
+        try { rt->sync_queue(); } catch (...) { drained = false; }
+    }
+    if (!drained) {
+        std::fprintf(stderr, "[Qwen4-PP%d] warning: replay graph destruction deferred after a queue drain failure\n", pp_size_);
+        return;
+    }
+    for (auto it = pp_replay_graphs_.begin(); it != pp_replay_graphs_.end();) {
+        const int st = it->second.stage;
+        if (st >= 0 && st < (int)ranks_.size() && ranks_[(size_t)st]) {
+            try { ranks_[(size_t)st]->l0_.destroy_recorded(it->second.commands); } catch (...) {}
+        }
+        it = pp_replay_graphs_.erase(it);
+    }
+}
+
+void Qwen4PPGroup::destroy_pp_replay_events() noexcept {
+    if (!pp_replay_event_pool_) return;
+    for (auto& rt : l0s_) {
+        if (!rt) continue;
+        try { rt->sync_queue(); } catch (...) {}
+    }
+    for (ze_event_handle_t ev : pp_replay_events_) if (ev) zeEventDestroy(ev);
+    pp_replay_events_.clear();
+    zeEventPoolDestroy(pp_replay_event_pool_);
+    pp_replay_event_pool_ = nullptr;
+    pp_replay_events_ready_ = false;
+}
+
+bool Qwen4PPGroup::pp_replay_step_eligible(int stage, int M, bool is_verify, bool has_dump_logits) const {
+    if (stage < 0 || stage >= pp_size_ || ranks_.empty()) return false;
+    const bool group_enabled = use_graph_replay_ && !env_flag_on("XE_NO_PP_REPLAY");
+    for (size_t r = 0; r < ranks_.size(); ++r) {
+        const Qwen4Engine& e = *ranks_[r];
+        Q4PPReplayEligibilityInput in;
+        in.group_enabled = group_enabled;
+        in.events_ready = pp_replay_events_ready_;
+        in.engine_graph_enabled = r < pp_engine_graph_capable_.size() && pp_engine_graph_capable_[r];
+        in.moe_slots = e.moe_slots_;
+        in.mrope_step_active = e.mrope_step_active_;
+        in.ts_enabled = e.l0_.ts_enabled_;
+        in.profile_enabled = e.profile_enabled_;
+        in.ue_print = e.ue_print_;
+        in.ue_host_collect = e.ue_collect_ && !e.ue_device_count_;
+        in.loop_enabled = e.loop_.enabled;
+        in.cpu_cold_on = e.moe_cpu_cold_on_ || e.moe_cpu_cold_active_;
+        in.has_dump_logits = has_dump_logits;
+        in.is_verify = is_verify;
+        in.M = M;
+        in.slot = e.active_slot_;
+        in.slot_capacity = Qwen4Engine::kGraphSlots;
+        if (!q4_pp_replay_eligible(in)) return false;
+    }
+    return true;
+}
+
+ze_command_list_handle_t Qwen4PPGroup::get_or_record_pp_m1_graph(int stage, int bucket, bool compute_lm_head, bool compute_topk) {
+    Qwen4Engine& e = *ranks_[(size_t)stage];
+    const Q4PPReplayKey key = q4_pp_replay_key(stage, pp_size_, e.active_slot_, bucket, compute_lm_head, compute_topk,
+                                               (uint8_t)e.gdn_state_dtype_, peer_p2p_);
+    auto it = pp_replay_graphs_.find(key);
+    if (it != pp_replay_graphs_.end()) return it->second.commands;
+    if (pp_replay_graphs_.size() >= kQ4PPReplayCacheCapacity) {
+        auto oldest = std::min_element(pp_replay_graphs_.begin(), pp_replay_graphs_.end(), [](const auto& a, const auto& b) {
+            return a.second.last_submission < b.second.last_submission;
+        });
+        Qwen4Engine& old_e = *ranks_[(size_t)oldest->second.stage];
+        old_e.l0_.wait_submission(oldest->second.last_submission);
+        old_e.l0_.destroy_recorded(oldest->second.commands);
+        pp_replay_graphs_.erase(oldest);
+    }
+
+    const size_t hop_bytes = (size_t)cfg_.hc_dim() * 2; // M=1
+    ze_command_list_handle_t cl = e.l0_.begin_record();
+    try {
+        if (stage > 0) {
+            Qwen4Engine& prev = *ranks_[(size_t)stage - 1];
+            e.l0_.ccs_wait(pp_replay_events_[(size_t)stage - 1]);
+            if (peer_p2p_) {
+                e.l0_.d2d(e.d_hc_state_, prev.d_hc_state_, hop_bytes);
+            } else {
+                e.l0_.h2d(e.d_hc_state_, h_hop_, hop_bytes);
+            }
+        }
+        e.enqueue_step_body(1, bucket, compute_lm_head, /*is_verify=*/false, compute_topk);
+        if (stage + 1 < pp_size_) {
+            if (!peer_p2p_) e.l0_.d2h(h_hop_, e.d_hc_state_, hop_bytes);
+            e.l0_.ccs_barrier_signal(pp_replay_events_[(size_t)stage]);
+        }
+        e.l0_.end_record(cl);
+    } catch (...) {
+        e.l0_.abort_record();
+        try { e.l0_.destroy_recorded(cl); } catch (...) {}
+        throw;
+    }
+    pp_replay_graphs_[key] = CachedPPReplayGraph{cl, 0, stage};
+    return cl;
+}
+
+void Qwen4PPGroup::set_use_graph_replay(bool v) {
+    use_graph_replay_ = v;
+    if (!v) clear_pp_replay_graphs();
+}
+
+void Qwen4PPGroup::warmup_graphs(int /*max_verify_m*/, bool include_topk) {
+    if (!use_graph_replay_ || env_flag_on("XE_NO_WARMUP_GRAPHS") || env_flag_on("XE_NO_PP_REPLAY")) return;
+    if (!pp_replay_step_eligible(0, 1, false, false)) return;
+    const auto t0 = std::chrono::steady_clock::now();
+    const int max_b = (max_seq_ > cfg_.qsa_index().first_sparse_pos()) ? 2 : ((max_seq_ > 512) ? 1 : 0);
+    for (int b = 0; b <= max_b; ++b) {
+        for (int s = 0; s < pp_size_; ++s) {
+            const bool lm = (s + 1 == pp_size_);
+            get_or_record_pp_m1_graph(s, b, lm, false);
+            if (include_topk) get_or_record_pp_m1_graph(s, b, lm, true);
+        }
+    }
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    std::fprintf(stderr, "[Qwen4-PP%d] Pre-recorded %zu resident decode replay graphs (M=1, buckets=0..%d) in %.1f ms\n",
+                 pp_size_, pp_replay_graphs_.size(), max_b, ms);
 }
 
 // Stage `from` has finished its layers (its state is flushed); stage from+1 starts by taking that state. The copy is
@@ -18641,21 +18892,52 @@ void Qwen4PPGroup::forward_batch(const int* tok_ids, const int* positions, int M
     front.gather_host_inputs(tok_ids, positions[0], M, /*commit_hist=*/!is_verify);
     for (size_t s = 1; s < ranks_.size(); ++s) ranks_[s]->copy_host_stage_from(front, M);
     const int bucket = front.depth_bucket(positions[M - 1]);
+    const bool use_pp_replay = pp_replay_step_eligible(0, M, is_verify, dump_last_logits != nullptr);
     size_t s = 0;
+    bool replay_submitting = false;
     try {
-        for (; s < ranks_.size(); ++s) {
-            Qwen4Engine& e = *ranks_[s];
-            if (s > 0) hop((int)s - 1, M);
-            const bool last = (s + 1 == ranks_.size());
-            e.enqueue_step_body(M, bucket, last && compute_lm_head, is_verify, compute_topk);
-            if (last && compute_lm_head && dump_last_logits != nullptr) {
-                void* last_lg = static_cast<float*>(e.d_logits_) + (is_verify ? (size_t)(M - 1) * cfg_.vocab_size : 0);
-                e.l0_.d2h(dump_last_logits, last_lg, (size_t)cfg_.vocab_size * sizeof(float));
+        if (use_pp_replay) {
+            for (auto& rk : ranks_) {
+                if (rk->imm_dirty_) { rk->l0_.sync(); rk->imm_dirty_ = false; }
             }
+            std::vector<ze_command_list_handle_t> cls(ranks_.size(), nullptr);
+            std::vector<Q4PPReplayKey> keys(ranks_.size());
+            for (s = 0; s < ranks_.size(); ++s) {
+                const bool last = (s + 1 == ranks_.size());
+                const bool stage_lm_head = last && compute_lm_head;
+                Qwen4Engine& e = *ranks_[s];
+                keys[s] = q4_pp_replay_key((int)s, pp_size_, e.active_slot_, bucket, stage_lm_head, compute_topk,
+                                           (uint8_t)e.gdn_state_dtype_, peer_p2p_);
+                cls[s] = get_or_record_pp_m1_graph((int)s, bucket, stage_lm_head, compute_topk);
+            }
+            // Level-Zero events are sticky. The previous replay step drained before returning, so this host reset is
+            // outside the GPU critical path and gives every boundary exactly one unsignaled -> signaled transition.
+            reset_pp_replay_events();
+            for (s = 0; s < ranks_.size(); ++s) {
+                replay_submitting = true;
+                Qwen4Engine& e = *ranks_[s];
+                e.l0_.submit_recorded(cls[s]);
+                pp_replay_graphs_.at(keys[s]).last_submission = e.l0_.submit_seq_;
+            }
+            back.l0_.sync_queue();
+        } else {
+            for (; s < ranks_.size(); ++s) {
+                Qwen4Engine& e = *ranks_[s];
+                if (s > 0) hop((int)s - 1, M);
+                const bool last = (s + 1 == ranks_.size());
+                e.enqueue_step_body(M, bucket, last && compute_lm_head, is_verify, compute_topk);
+                if (last && compute_lm_head && dump_last_logits != nullptr) {
+                    void* last_lg = static_cast<float*>(e.d_logits_) + (is_verify ? (size_t)(M - 1) * cfg_.vocab_size : 0);
+                    e.l0_.d2h(dump_last_logits, last_lg, (size_t)cfg_.vocab_size * sizeof(float));
+                }
+            }
+            back.l0_.sync();
         }
-        back.l0_.sync();
     } catch (...) {
-        for (auto& rk : ranks_) rk->recover_step_on_error(false);
+        // A downstream replay list can legitimately be waiting on a boundary whose upstream submission failed. The
+        // step is abandoned, so release the waits before draining; no output from this partial step is consumed.
+        if (replay_submitting) for (ze_event_handle_t ev : pp_replay_events_) if (ev) zeEventHostSignal(ev);
+        for (auto& rk : ranks_) rk->recover_step_on_error(true);
         throw;
     }
     for (auto& rk : ranks_) rk->imm_dirty_ = false;

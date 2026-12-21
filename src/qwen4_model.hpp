@@ -1365,11 +1365,9 @@ public:
         uint64_t dec_steps = 0, dec_tokens = 0;  // decode / verify steps (M <= max_decode_batch_) seen by layer 0
         uint64_t pre_hits = 0, pre_misses = 0, pre_waves = 0, pre_chunks = 0;
         uint64_t bytes_h2d = 0, bytes_h2d_pre = 0; // all copies / the prefill share
-        double   stage_ms = 0.0;                 // host time in LRU planning + copy issue (+ prefill copy stalls)
-        double   route_ms = 0.0;                 // host time blocked on the router top-k D2H (blocking order: includes prerequisite compute)
-        uint64_t route_syncs = 0;                // decode routing steps that blocked the host (one per layer per step)
-        uint64_t route_overlapped = 0;           // of those, steps whose shared expert was queued before the wait (XE_MOE_ROUTE_OVERLAP=1)
-        uint64_t copy_cmds = 0;                  // H2D copy commands issued for expert loads (decode + prefill)
+        double   stage_ms = 0.0, route_ms = 0.0; // planning+copy issue; router D2H wait (decode+prefill)
+        double   route_dec_ms = 0.0, route_plan_ms = 0.0, route_issue_ms = 0.0, route_slot_h2d_ms = 0.0; // decode breakdown
+        uint64_t route_syncs = 0, route_overlapped = 0, copy_cmds = 0;
     };
     // MoE cache state (moe_slots_ == 0: every expert resident)
     MoeCacheOptions moe_opt_;
@@ -1386,8 +1384,9 @@ public:
     bool moe_loads_pending_ = false;      // decode: BCS copies queued for this layer whose wait is not yet on the compute list
     std::vector<MoeLoad> moe_deferred_loads_; // decode misses planned but not queued, so the shared expert can be queued first
     int moe_deferred_idx_ = -1;             // class of moe_deferred_loads_; -1 if none
-    bool moe_route_overlap_ = true;         // XE_MOE_ROUTE_OVERLAP; requires a copy event and standalone shared expert
-    bool moe_route_ev_ok_ = false;          // the copy-engine event pool has the router-readback event
+    bool moe_route_overlap_ = true, moe_route_ev_ok_ = false, moe_route_usm_flag_ = false;
+    uint32_t moe_route_spin_us_ = 200;      // 0 = blocking (XE_NO_ROUTE_SPIN_WAIT=1); override XE_ROUTE_SPIN_US
+    uint64_t* h_route_ts_ = nullptr;        // cached host-USM completion timestamp (XE_ROUTE_USM_FLAG=1)
     Q4MoeRoutePhase moe_route_phase_;       // armed between moe_cache_route_begin and _finish
     std::chrono::steady_clock::time_point moe_route_t0_{};
     // Host tiers (--moe-host-gb below the routed size): null = every routed expert is mirrored in pinned host RAM (moe_host_)
@@ -2295,133 +2294,6 @@ public:
 // Per-layer resident bytes from the checkpoint headers (nothing is copied). Shared by Qwen4PPGroup and the --pp auto planner.
 PPCensus qwen4_pp_census(const std::string& model_dir);
 
-class Qwen4PPGroup {
-public:
-    std::vector<std::unique_ptr<L0Runtime>> l0s_;
-    std::vector<std::unique_ptr<Qwen4Engine>> ranks_;   // one engine per stage; the name keeps template parity with Qwen4TPGroup
-    Qwen4Config cfg_;
-    int pp_size_ = 1;
-    int tp_size_ = 1;
-    int max_seq_ = 32768;
-    int max_decode_batch_ = 8;
-    bool use_graph_replay_ = false;                     // stages run the immediate (non-recorded) step body
-    bool peer_p2p_ = false;
-    bool last_was_mtp_ = false;
-    std::vector<int> bounds_;                           // pp_size_ + 1 layer boundaries, bounds_[0] = 0, bounds_.back() = num_layers
-    void* h_hop_ = nullptr;                             // pinned host bounce buffer for the no-P2P hop
-    uint64_t hop_count_ = 0;
-    struct PendingGroupSnap {
-        bool active = false;
-        Q4PrefixCache* cache = nullptr;
-        std::vector<int32_t> tokens;
-        bool include_mtp = false;
-        int split_len = 0;
-        std::vector<Qwen4ImageKey> images;
-    } pending_group_snap_;
-    double hop_ms_total_ = 0.0;                         // XE_PP_HOP_STATS=1 only (adds a sync per hop)
-
-    // `split` holds the first layer of stages 1..pp-1 (--pp-split); empty picks the split that balances resident bytes.
-    // `moe_cache` applies to every stage (its slot sizing and host budget are divided per stage).
-    Qwen4PPGroup(const std::vector<int>& device_indices, bool force_spirv, const std::string& kernel_dir,
-                 const std::string& model_dir, const std::string& ngram_path, int max_seq, int max_batch, Q4KvLayout kv_layout,
-                 const std::vector<int>& split, const MoeCacheOptions& moe_cache,
-                 bool kv_unified = false, size_t kv_pool_bytes = 0,
-                 int max_decode_batch = 8);
-    ~Qwen4PPGroup();
-
-    // Hop timing: copies M rows of hc state stage 0 -> 1 `iters` times, each followed by a sync; microseconds.
-    void bench_hop(int M, int iters, double& mean_us, double& min_us);
-    void hop(int from_stage, int M);
-
-    void set_use_graph_replay(bool) {}
-    void warmup_graphs(int, bool) {}
-    void check_tp_errors() {}
-    void attach_loop_adapter(const std::string&, const std::string&, int) {
-        throw std::runtime_error("Fail-closed: --loop cannot combine with --pp");
-    }
-    void reset_state();
-    void set_vision_context(const Qwen4VisionContext& ctx);
-    void clear_vision_context();
-    size_t prefix_snapshot_bytes(int len, bool include_mtp) const;
-    std::shared_ptr<Q4PrefixEntry> capture_prefix_entry(const std::vector<int32_t>& tokens, bool include_mtp);
-    void restore_prefix_entry(const Q4PrefixEntry& entry);
-    std::shared_ptr<Q4PrefixEntry> capture_prefix_prefix(const std::vector<int32_t>& prompt, int len, bool include_mtp);
-    void enqueue_async_prefix_entry(Q4PrefixCache& cache, std::vector<int32_t> tokens, bool include_mtp,
-                                    int split_len = 0, std::vector<Qwen4ImageKey> images = {}, int mtp_next_token = -1);
-    void flush_async_prefix_entry();
-    void init_slot_pool(int max_slots);
-    void select_slot(int slot_id);
-    void reset_slot(int slot_id);
-    bool kv_unified() const { return !ranks_.empty() && ranks_[0]->kv_unified(); }
-    GdnStateDtype gdn_state_dtype() const { return ranks_.empty() ? GdnStateDtype::F32 : ranks_[0]->gdn_state_dtype(); }
-    void set_kv_evict_callback(std::function<bool()> cb) {
-        for (auto& rk : ranks_) rk->set_kv_evict_callback(cb);
-    }
-    size_t reclaim_slot_kv(int slot_id) {
-        size_t freed = 0;
-        for (auto& rk : ranks_) freed += rk->reclaim_slot_kv(slot_id);
-        return freed;
-    }
-    int slot_mapped_kv_tokens(int slot_id) const {
-        return ranks_.empty() ? max_seq_ : ranks_[0]->slot_mapped_kv_tokens(slot_id);
-    }
-    int kv_pool_capacity_tokens() const {
-        int m = max_seq_;
-        for (const auto& rk : ranks_) m = std::min(m, rk->kv_pool_capacity_tokens());
-        return m;
-    }
-    int kv_pool_free_tokens() const {
-        if (!kv_unified()) return -1;
-        int m = max_seq_;
-        for (const auto& rk : ranks_) {
-            const int f = rk->kv_pool_free_tokens();
-            if (f < 0) return -1;
-            m = std::min(m, f);
-        }
-        return m;
-    }
-    // Every rank maps its own copy of a slot's ranges, so a job must fit on each rank.
-    KvAdmitVerdict kv_pool_admit(std::span<const KvSlotTarget> active, const KvSlotTarget& incoming) const {
-        KvAdmitVerdict v;
-        for (size_t r = 0; r < ranks_.size(); ++r) {
-            const KvAdmitVerdict rv = ranks_[r]->kv_pool_admit(active, incoming);
-            v = r == 0 ? rv : kv_admit_worse(v, rv);
-        }
-        return v;
-    }
-    KvAdmitVerdict kv_pool_alone(int tokens) const {
-        KvAdmitVerdict v;
-        for (size_t r = 0; r < ranks_.size(); ++r) v = r == 0 ? ranks_[r]->kv_pool_alone(tokens) : kv_admit_worse(v, ranks_[r]->kv_pool_alone(tokens));
-        return v;
-    }
-    size_t kv_pool_chunk_bytes() const { return ranks_.empty() ? 0 : ranks_[0]->kv_pool_chunk_bytes(); }
-    void copy_slot_mtp_h(int slot_id, int n_rows) { if (cfg_.has_mtp && !ranks_.empty()) ranks_.back()->copy_slot_mtp_h(slot_id, n_rows); }
-    void forward_slots_batch(const int* slot_ids, const int* tok_ids, const int* positions, int M,
-                             int* out_next_tokens, bool compute_topk = true, bool verify = false);
-    bool has_tree_verify() const { return false; }
-    void set_tree_verify(bool) {}
-    void promote_tree_fork(int, int, int) {}
-    void forward_batch(const int* tok_ids, const int* positions, int M, int* out_next_tokens,
-                       bool compute_lm_head = true, float* dump_last_logits = nullptr, bool is_verify = false,
-                       bool compute_topk = true);
-    void prefill_chunk_layer_slice(const int* tok_ids, const int* positions, int M, int layer_start, int layer_stop,
-                                   int* out_next_tokens, bool compute_lm_head = true, float* dump_last_logits = nullptr, bool compute_topk = true) {
-        if (layer_start == 0 && layer_stop == cfg_.num_layers) { forward_batch(tok_ids, positions, M, out_next_tokens, compute_lm_head, dump_last_logits, false, compute_topk); return; }
-        throw std::runtime_error("Fail-closed: prefill_chunk_layer_slice is not supported with --pp");
-    }
-    void abort_prefill_layer_slice() noexcept {} bool can_layer_major_prefill() const { return false; }
-    void set_next_prefill_hint(const int*, int, int, int) {} int forward_prefill_layer_major(const int*, int, int, int, int*, bool, float*, bool = false,
-                                    const std::function<bool()>& = nullptr, bool = false) { return 0; }
-    // Final-stage MTP runs on ranks_.back(); verify/commit span all stages. DFlash/SoloSpec require 1 engine.
-    void commit_verify(const int* tok_ids, int pos0, int n_commit, bool defer = false, int verify_row = 0);
-    void commit_verify_batch(const Qwen4Engine::CommitSlot*, int, bool = false) { throw std::runtime_error("Fail-closed: batched commit_verify_batch is not supported with --pp"); }
-    void drain_deferred() {} bool kv_asym() const { return ranks_.front()->kv_asym(); } bool mtp_batch_draft_enabled() const { return false; }
-    int mtp_draft_vocab() const { return (cfg_.has_mtp && !ranks_.empty()) ? ranks_.back()->mtp_draft_vocab() : cfg_.vocab_size; }
-    void mtp_forward(const int* tok_ids, const int* positions, int M, bool from_target_h, int* out_next_tok, bool compute_lm_head = true, bool compute_topk = true);
-    void mtp_forward_slots(const Qwen4Engine::MtpSlotRequest*, int, bool, int*, bool = true) { throw std::runtime_error("Fail-closed: batched MTP is not supported with --pp"); }
-    void read_topk_logits(int M, int K, float* out_vals, int* out_idxs) { ranks_.back()->read_topk_logits(M, K, out_vals, out_idxs); }
-    int read_mtp_logits(float* dst, int rows = 1) { if (!cfg_.has_mtp) throw std::runtime_error("Fail-closed: MTP is not loaded on this --pp group"); return ranks_.back()->read_mtp_logits(dst, rows); }
-    void read_all_logits(float* dst, int rows) { ranks_.back()->read_all_logits(dst, rows); } void read_logits_row(int row, float* dst) { ranks_.back()->read_logits_row(row, dst); }
-};
 } // namespace xe2
+#include "qwen4_pp_group.hpp"
 #include "qwen4_ep_group.hpp"
