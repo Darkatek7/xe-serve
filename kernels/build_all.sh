@@ -126,14 +126,14 @@ TARGETS = [
     # 144 = 142 (v0.16.1 pruned) + 1 (qwen4_hc_comb_norm_actq8_pre_bf16, #102) + 1 (qwen4_router_gemv_topk8_group_m4, #156).
     # 145 = 144 + 1 (qwen4_qsa_sparse_attn_stage1_i8_fast cooperative GQA + 16-tok double-buffered decode).
     # 147 = 145 + 2 (qwen4_qsa_sparse_attn_stage1_g12 & qwen4_qsa_sparse_attn_stage1_i8_fast_g12).
-    # 152 = 147 + 5 (qwen4_ep_* pure Expert Parallelism helpers).
+    # 155 = 152 + 3 (qwen4_gdn_conv_silu_commit_all_bf16 + qwen4_gdn_step_commit_all_{f32,bf16s}).
     ("qwen4_ops", "qwen4_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
-     152, True, None),
-    # 136 = 133 (qwen4_router_gemv_topk10_e512_m8 for M=5..8 verify) + 3 (qwen4_hc_comb_norm_inj_moered10_ar_bf16, qwen4_router_gemv_topk10_e512_m1_w32, qwen4_gdn_decode_core_m1_bf16s_exl3).
+     155, True, None),
+    # 139 = 136 (#324) + 3 (batched all-layer GDN commit kernels).
     ("qwen4_ops_decode128", "qwen4_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -DQWEN4_OPS_DECODE128_ONLY",
-     136, False, (
+     139, False, (
          "qwen4_embed_", "qwen4_hc_combine", "qwen4_hc_silu", "qwen4_hc_up_gate",
          "qwen4_hc_comb_norm_", "qwen4_hc_down_silu_", "qwen4_hc_up_mix_", "qwen4_hc_lr_actq8", "qwen4_hc_down_i8_vnni_dec", "qwen4_hc_up_i8_vnni_dec", "qwen4_lm_head_actq8", "qwen4_lm_head_i8_vnni_dpas",
          "qwen4_bf16_gemv", "qwen4_ple_",
@@ -145,6 +145,7 @@ TARGETS = [
          "qwen4_moe_reduce", "qwen4_mtp_", "qwen4_bf16_to_f32", "qwen4_lm_head_i8_", "qwen4_tp_", "qwen4_ep_",
          "qwen4_topk64_", "qwen4_actq8_rows", "qwen4_i8_vnni_dpas_m8",
          "qwen4_x4_bf16_dpas_", "qwen4_gdn_step_m8", "qwen4_gdn_conv_silu_m8", "qwen4_gdn_decode_core_m1",
+         "qwen4_gdn_conv_silu_commit_all", "qwen4_gdn_step_commit_all",
          "qwen4_gdn_core_m4", "qwen4_gdn_core_m8", "qwen4_ue_",
      )),
     # Packed INT4 QSA KV cache (--kv-quant int4): XMX prefill from the 256-GRF build, store/decode from 128-GRF.

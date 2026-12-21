@@ -25,13 +25,16 @@ inline constexpr int kQ4ExactVerifyRows = 16;
 // A packed EXL3 head uses complete 128-column Hadamard tiles. Keep the
 // physical pitch unchanged. Compacting consecutive rows in place is safe
 // when even the second destination ends before the second source starts.
-inline int q4_exl3_mtp_cols(const char* raw, int vocab) {
+inline int q4_exl3_mtp_cols(const char* raw, int vocab, bool allow_full_m1 = false) {
     if (!raw || std::string_view(raw) == "0") return 0;
     const auto end = raw + std::string_view(raw).size();
     int n = 0;
     const auto result = std::from_chars(raw, end, n);
-    if (result.ec != std::errc{} || result.ptr != end || n < 128 || n % 128 || n > vocab / 2)
-        throw std::invalid_argument("XE_EXL3_MTP_COLS must be 0 or a positive multiple of 128 up to half the vocabulary");
+    const int cap = allow_full_m1 ? (vocab & ~127) : (vocab / 2);
+    if (result.ec != std::errc{} || result.ptr != end || n < 128 || n % 128 || n > cap)
+        throw std::invalid_argument(allow_full_m1
+            ? "XE_EXL3_MTP_COLS must be 0 or a positive multiple of 128 up to the local vocabulary"
+            : "XE_EXL3_MTP_COLS must be 0 or a positive multiple of 128 up to half the vocabulary");
     return n;
 }
 

@@ -2280,6 +2280,15 @@ kernel void qwen4_moe_reduce_add_shared_inv_w_rs_i8_bf16(
 #undef Q4RW_OPS_PACK
 
 // 13. MTP Pre-FC Norms (parametrized grouped_2048 = 0 or 1) + Broadcast Add
+// Vectorized BF16->FP32 conversion & dot8 defined before qwen4_mtp_pre_fc_norms_bf16.
+static inline float8 mtp_bf16_to_f32_8(ushort8 v) {
+    return as_float8(convert_uint8(v) << 16);
+}
+static inline float mtp_dot8(float8 a, float8 b) {
+    return fma(a.s7, b.s7, fma(a.s6, b.s6, fma(a.s5, b.s5, fma(a.s4, b.s4,
+           fma(a.s3, b.s3, fma(a.s2, b.s2, fma(a.s1, b.s1, a.s0 * b.s0)))))));
+}
+
 __attribute__((intel_reqd_sub_group_size(16)))
 kernel void qwen4_mtp_pre_fc_norms_bf16(
     global const ushort* restrict emb_in,  // [M, H]
@@ -2296,23 +2305,119 @@ kernel void qwen4_mtp_pre_fc_norms_bf16(
     int lid  = (int)get_local_id(0);
     int sg   = lid >> 4;
     int lane = lid & 15;
-    local float sg_sq[16];
-    // One slot per reduction result: the next pass writes its partial sums to sg_sq[] while slower
-    // sub-groups may still be reading the previous result, so a result must not live in sg_sq[0].
-    local float sg_res[3];
+    local float sg_sq[5][16];
+    local float sg_res[5];
 
     global const ushort* er = emb_in + (long)m * H;
     global ushort* eo = emb_out + (long)m * H;
+    global const ushort* hr = hid_in + (long)m * (4 * H);
+    global ushort* ho = hid_out + (long)m * (4 * H);
+
+    // Fast vectorized path: 16 SGs x 128 elems = 2048 elems/iter, single global read into registers,
+    // all 5 RMS norms (emb + 4 hid streams) reduced in ONE barrier (35 us -> ~3 us on B70 M=1).
+    if ((H & 127) == 0 && H <= 4096) {
+        const int base0 = sg * 128;
+        const int base1 = base0 + 2048;
+        const bool has0 = (base0 < H);
+        const bool has1 = (base1 < H);
+
+        float8 e0 = (float8)(0.0f), e1 = (float8)(0.0f);
+        float8 h00 = (float8)(0.0f), h01 = (float8)(0.0f);
+        float8 h10 = (float8)(0.0f), h11 = (float8)(0.0f);
+        float8 h20 = (float8)(0.0f), h21 = (float8)(0.0f);
+        float8 h30 = (float8)(0.0f), h31 = (float8)(0.0f);
+        float esq = 0.0f, hsq0 = 0.0f, hsq1 = 0.0f, hsq2 = 0.0f, hsq3 = 0.0f;
+
+        if (has0) {
+            e0  = mtp_bf16_to_f32_8(intel_sub_group_block_read_us8(er + base0));
+            h00 = mtp_bf16_to_f32_8(intel_sub_group_block_read_us8(hr + 0 * H + base0));
+            h10 = mtp_bf16_to_f32_8(intel_sub_group_block_read_us8(hr + 1 * H + base0));
+            h20 = mtp_bf16_to_f32_8(intel_sub_group_block_read_us8(hr + 2 * H + base0));
+            h30 = mtp_bf16_to_f32_8(intel_sub_group_block_read_us8(hr + 3 * H + base0));
+            esq  = mtp_dot8(e0,  e0);
+            hsq0 = mtp_dot8(h00, h00);
+            hsq1 = mtp_dot8(h10, h10);
+            hsq2 = mtp_dot8(h20, h20);
+            hsq3 = mtp_dot8(h30, h30);
+        }
+        if (has1) {
+            e1  = mtp_bf16_to_f32_8(intel_sub_group_block_read_us8(er + base1));
+            h01 = mtp_bf16_to_f32_8(intel_sub_group_block_read_us8(hr + 0 * H + base1));
+            h11 = mtp_bf16_to_f32_8(intel_sub_group_block_read_us8(hr + 1 * H + base1));
+            h21 = mtp_bf16_to_f32_8(intel_sub_group_block_read_us8(hr + 2 * H + base1));
+            h31 = mtp_bf16_to_f32_8(intel_sub_group_block_read_us8(hr + 3 * H + base1));
+            esq  += mtp_dot8(e1,  e1);
+            hsq0 += mtp_dot8(h01, h01);
+            hsq1 += mtp_dot8(h11, h11);
+            hsq2 += mtp_dot8(h21, h21);
+            hsq3 += mtp_dot8(h31, h31);
+        }
+        esq  = sub_group_reduce_add(esq);
+        hsq0 = sub_group_reduce_add(hsq0);
+        hsq1 = sub_group_reduce_add(hsq1);
+        hsq2 = sub_group_reduce_add(hsq2);
+        hsq3 = sub_group_reduce_add(hsq3);
+        if (lane == 0) {
+            sg_sq[0][sg] = esq;
+            sg_sq[1][sg] = hsq0;
+            sg_sq[2][sg] = hsq1;
+            sg_sq[3][sg] = hsq2;
+            sg_sq[4][sg] = hsq3;
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        if (sg < 5) {
+            float t = sub_group_reduce_add(sg_sq[sg][lane]);
+            if (lane == 0) sg_res[sg] = t;
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        float inv_e = rsqrt(sg_res[0] / (float)H + eps);
+        float inv_h0, inv_h1, inv_h2, inv_h3;
+        if (grouped_2048) {
+            inv_h0 = rsqrt(sg_res[1] / (float)H + eps);
+            inv_h1 = rsqrt(sg_res[2] / (float)H + eps);
+            inv_h2 = rsqrt(sg_res[3] / (float)H + eps);
+            inv_h3 = rsqrt(sg_res[4] / (float)H + eps);
+        } else {
+            float inv_all = rsqrt(((sg_res[1] + sg_res[2]) + (sg_res[3] + sg_res[4])) / (float)(4 * H) + eps);
+            inv_h0 = inv_all; inv_h1 = inv_all; inv_h2 = inv_all; inv_h3 = inv_all;
+        }
+        if (has0) {
+            float8 we0 = mtp_bf16_to_f32_8(intel_sub_group_block_read_us8(w_emb + base0));
+            float8 wh0 = mtp_bf16_to_f32_8(intel_sub_group_block_read_us8(w_hid + 0 * H + base0));
+            float8 wh1 = mtp_bf16_to_f32_8(intel_sub_group_block_read_us8(w_hid + 1 * H + base0));
+            float8 wh2 = mtp_bf16_to_f32_8(intel_sub_group_block_read_us8(w_hid + 2 * H + base0));
+            float8 wh3 = mtp_bf16_to_f32_8(intel_sub_group_block_read_us8(w_hid + 3 * H + base0));
+            intel_sub_group_block_write_us8(eo + base0,           intel_convert_bfloat168_as_ushort8(e0  * inv_e  * (1.0f + we0)));
+            intel_sub_group_block_write_us8(ho + 0 * H + base0,   intel_convert_bfloat168_as_ushort8(h00 * inv_h0 * (1.0f + wh0)));
+            intel_sub_group_block_write_us8(ho + 1 * H + base0,   intel_convert_bfloat168_as_ushort8(h10 * inv_h1 * (1.0f + wh1)));
+            intel_sub_group_block_write_us8(ho + 2 * H + base0,   intel_convert_bfloat168_as_ushort8(h20 * inv_h2 * (1.0f + wh2)));
+            intel_sub_group_block_write_us8(ho + 3 * H + base0,   intel_convert_bfloat168_as_ushort8(h30 * inv_h3 * (1.0f + wh3)));
+        }
+        if (has1) {
+            float8 we1 = mtp_bf16_to_f32_8(intel_sub_group_block_read_us8(w_emb + base1));
+            float8 wh0 = mtp_bf16_to_f32_8(intel_sub_group_block_read_us8(w_hid + 0 * H + base1));
+            float8 wh1 = mtp_bf16_to_f32_8(intel_sub_group_block_read_us8(w_hid + 1 * H + base1));
+            float8 wh2 = mtp_bf16_to_f32_8(intel_sub_group_block_read_us8(w_hid + 2 * H + base1));
+            float8 wh3 = mtp_bf16_to_f32_8(intel_sub_group_block_read_us8(w_hid + 3 * H + base1));
+            intel_sub_group_block_write_us8(eo + base1,           intel_convert_bfloat168_as_ushort8(e1  * inv_e  * (1.0f + we1)));
+            intel_sub_group_block_write_us8(ho + 0 * H + base1,   intel_convert_bfloat168_as_ushort8(h01 * inv_h0 * (1.0f + wh0)));
+            intel_sub_group_block_write_us8(ho + 1 * H + base1,   intel_convert_bfloat168_as_ushort8(h11 * inv_h1 * (1.0f + wh1)));
+            intel_sub_group_block_write_us8(ho + 2 * H + base1,   intel_convert_bfloat168_as_ushort8(h21 * inv_h2 * (1.0f + wh2)));
+            intel_sub_group_block_write_us8(ho + 3 * H + base1,   intel_convert_bfloat168_as_ushort8(h31 * inv_h3 * (1.0f + wh3)));
+        }
+        return;
+    }
+
     float esq = 0.0f;
     for (int i = lid; i < H; i += 256) {
         float v = bf16_to_f32(er[i]);
         esq = fma(v, v, esq);
     }
     esq = sub_group_reduce_add(esq);
-    if (lane == 0) sg_sq[sg] = esq;
+    if (lane == 0) sg_sq[0][sg] = esq;
     barrier(CLK_LOCAL_MEM_FENCE);
     if (sg == 0) {
-        float t = sub_group_reduce_add(sg_sq[lane]);
+        float t = sub_group_reduce_add(sg_sq[0][lane]);
         if (lane == 0) sg_res[0] = rsqrt(t / (float)H + eps);
     }
     barrier(CLK_LOCAL_MEM_FENCE);
@@ -2321,8 +2426,6 @@ kernel void qwen4_mtp_pre_fc_norms_bf16(
         eo[i] = f32_to_bf16(bf16_to_f32(er[i]) * inv_e * (1.0f + bf16_to_f32(w_emb[i])));
     }
 
-    global const ushort* hr = hid_in + (long)m * (4 * H);
-    global ushort* ho = hid_out + (long)m * (4 * H);
     if (grouped_2048) {
         for (int s = 0; s < 4; ++s) {
             float hsq = 0.0f;
@@ -2331,10 +2434,10 @@ kernel void qwen4_mtp_pre_fc_norms_bf16(
                 hsq = fma(v, v, hsq);
             }
             hsq = sub_group_reduce_add(hsq);
-            if (lane == 0) sg_sq[sg] = hsq;
+            if (lane == 0) sg_sq[0][sg] = hsq;
             barrier(CLK_LOCAL_MEM_FENCE);
             if (sg == 0) {
-                float t = sub_group_reduce_add(sg_sq[lane]);
+                float t = sub_group_reduce_add(sg_sq[0][lane]);
                 if (lane == 0) sg_res[1] = rsqrt(t / (float)H + eps);
             }
             barrier(CLK_LOCAL_MEM_FENCE);
@@ -2351,10 +2454,10 @@ kernel void qwen4_mtp_pre_fc_norms_bf16(
             hsq = fma(v, v, hsq);
         }
         hsq = sub_group_reduce_add(hsq);
-        if (lane == 0) sg_sq[sg] = hsq;
+        if (lane == 0) sg_sq[0][sg] = hsq;
         barrier(CLK_LOCAL_MEM_FENCE);
         if (sg == 0) {
-            float t = sub_group_reduce_add(sg_sq[lane]);
+            float t = sub_group_reduce_add(sg_sq[0][lane]);
             if (lane == 0) sg_res[2] = rsqrt(t / (float)(4 * H) + eps);
         }
         barrier(CLK_LOCAL_MEM_FENCE);
@@ -9495,6 +9598,307 @@ kernel void qwen4_gdn_conv_silu_m8_bf16(
     if (commit_ring && m >= ring_write_start) {
         conv_ring[(long)((pos0 + m) & 15) * C + c] = cur_b;
     }
+}
+
+// =========================================================================
+// 27b. Batched All-Layer GDN Commit Kernels (72 launches -> 2 launches!)
+//      Packs all n_lin linear layers into 2 indirect-pointer launches using
+//      per-layer table [n_lin * 7] ulong:
+//        0: raw_qkv_save, 1: conv1d_w, 2: conv_ring, 3: ab_save,
+//        4: A_log, 5: dt_bias, 6: S_state.
+//      Bit-exact with qwen4_gdn_conv_silu_m8_bf16 + qwen4_gdn_step_m8_{f32,bf16s}
+//      with write_out=0, commit_state=1 (zero q_slm, zero q reads, zero o_out).
+// =========================================================================
+kernel void qwen4_gdn_conv_silu_commit_all_bf16(
+    global const ulong* restrict layer_ptrs,   // [n_lin * 7]
+    global ushort*      restrict qkv_conv_all, // [n_lin, M, C] BF16
+    global const int*   restrict positions,    // [M] (contiguous from pos0)
+    const int M,
+    const int C,
+    const int n_lin
+) {
+    int c = (int)get_global_id(0);
+    if (c >= C) return;
+    int m  = (int)get_group_id(1);
+    int li = (int)get_group_id(2);
+    if (li >= n_lin) return;
+    int pos0 = positions[0];
+
+    global const ulong*  lp        = layer_ptrs + (long)li * 7;
+    global const ushort* raw_in    = (global const ushort*)lp[0];
+    global const ushort* conv_w    = (global const ushort*)lp[1];
+    global ushort*       conv_ring = (global ushort*)lp[2];
+    global ushort*       qkv_conv  = qkv_conv_all + (long)li * M * C;
+
+    ushort4 w4 = ((global const ushort4*)conv_w)[c];
+    float w0 = bf16_to_f32(w4.x);
+    float w1 = bf16_to_f32(w4.y);
+    float w2 = bf16_to_f32(w4.z);
+    float w3 = bf16_to_f32(w4.w);
+
+    ushort cur_b = raw_in[(long)m * C + c];
+    float p3 = (m >= 3) ? bf16_to_f32(raw_in[(long)(m - 3) * C + c])
+                        : ((pos0 + m >= 3) ? bf16_to_f32(conv_ring[(long)((pos0 + m - 3) & 15) * C + c]) : 0.0f);
+    float p2 = (m >= 2) ? bf16_to_f32(raw_in[(long)(m - 2) * C + c])
+                        : ((pos0 + m >= 2) ? bf16_to_f32(conv_ring[(long)((pos0 + m - 2) & 15) * C + c]) : 0.0f);
+    float p1 = (m >= 1) ? bf16_to_f32(raw_in[(long)(m - 1) * C + c])
+                        : ((pos0 + m >= 1) ? bf16_to_f32(conv_ring[(long)((pos0 + m - 1) & 15) * C + c]) : 0.0f);
+    float cur = bf16_to_f32(cur_b);
+
+    float acc = w0 * p3;
+    acc = fma(w1, p2, acc);
+    acc = fma(w2, p1, acc);
+    acc = fma(w3, cur, acc);
+    float y = acc / (1.0f + exp(-acc));
+    qkv_conv[(long)m * C + c] = f32_to_bf16(y);
+
+    int ring_write_start = (M > 3) ? (M - 3) : 0;
+    if (m >= ring_write_start) {
+        conv_ring[(long)((pos0 + m) & 15) * C + c] = cur_b;
+    }
+}
+
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void qwen4_gdn_step_commit_all_f32(
+    global const ulong*  restrict layer_ptrs,   // [n_lin * 7]
+    global const ushort* restrict qkv_conv_all, // [n_lin, M, c_qkv] BF16
+    const int M,
+    const int Hk,
+    const int Hv,
+    const int ab_stride,
+    const int n_lin
+) {
+    int hv   = (int)get_group_id(0);
+    int vblk = (int)get_group_id(1);
+    int li   = (int)get_group_id(2);
+    if (li >= n_lin) return;
+    int lid  = (int)get_local_id(0);
+    int sg   = lid >> 4;
+    int lane = lid & 15;
+    int v0   = vblk * 32 + sg * 4;
+    int hk   = hv / (Hv / Hk);
+
+    int q_dim = Hk * 128;
+    int k_dim = Hk * 128;
+    int c_qkv = q_dim + k_dim + Hv * 128;
+
+    global const ulong*  lp       = layer_ptrs + (long)li * 7;
+    global const ushort* ab_in    = (global const ushort*)lp[3];
+    global const float*  A_log    = (global const float*)lp[4];
+    global const float*  dt_bias  = (global const float*)lp[5];
+    global float*        S_state  = (global float*)lp[6];
+    global const ushort* qkv_conv = qkv_conv_all + (long)li * M * c_qkv;
+
+    local float8 k_slm[8][16]; // 4 KiB (no q_slm needed for commit-only)
+    local float  d_slm[8];
+    local float  b_slm[8];
+    local ushort v_slm[8][32];
+
+    global float* sp0 = S_state + ((long)hv * 128 + v0 + 0) * 128;
+    global float* sp1 = S_state + ((long)hv * 128 + v0 + 1) * 128;
+    global float* sp2 = S_state + ((long)hv * 128 + v0 + 2) * 128;
+    global float* sp3 = S_state + ((long)hv * 128 + v0 + 3) * 128;
+    float8 s0 = as_float8(intel_sub_group_block_read8((global uint*)sp0));
+    float8 s1 = as_float8(intel_sub_group_block_read8((global uint*)sp1));
+    float8 s2 = as_float8(intel_sub_group_block_read8((global uint*)sp2));
+    float8 s3 = as_float8(intel_sub_group_block_read8((global uint*)sp3));
+    const float a_log_v = A_log[hv];
+    const float dt_b    = dt_bias[hv];
+
+    __attribute__((opencl_unroll_hint(1)))
+    for (int t0 = 0; t0 < M; t0 += 8) {
+        int lim = M - t0;
+        if (lim > 8) lim = 8;
+
+        if (sg < lim) {
+            int t = t0 + sg;
+            global const ushort* row_qkv = qkv_conv + (long)t * c_qkv;
+            ushort8 kp = intel_sub_group_block_read_us8(row_qkv + (long)(q_dim + hk * 128));
+            const int vbase = q_dim + k_dim + hv * 128 + vblk * 32;
+            ushort v_lo = intel_sub_group_block_read_us(row_qkv + vbase);
+            ushort v_hi = intel_sub_group_block_read_us(row_qkv + vbase + 16);
+            ushort ab_a = 0, ab_b = 0;
+            if (lane == 0) {
+                ab_a = ab_in[(long)t * ab_stride + hv];
+                ab_b = ab_in[(long)t * ab_stride + Hv + hv];
+            }
+            float a_exp = exp(a_log_v);
+            float8 kv = q4_bf16_to_f32_8(kp);
+            float k_sq = sub_group_reduce_add(q4_dot8(kv, kv));
+            kv *= rsqrt(k_sq + 1e-6f);
+            k_slm[sg][lane] = kv;
+            v_slm[sg][lane]      = v_lo;
+            v_slm[sg][lane + 16] = v_hi;
+            if (lane == 0) {
+                float a_val = bf16_to_f32(ab_a);
+                float b_val = bf16_to_f32(ab_b);
+                float x_a   = a_val + dt_b;
+                float sp    = (x_a <= 20.0f) ? log(1.0f + exp(x_a)) : x_a;
+                d_slm[sg]   = exp(-a_exp * sp);
+                b_slm[sg]   = 1.0f / (1.0f + exp(-b_val));
+            }
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+
+        const int rbase = sg * 4;
+        __attribute__((opencl_unroll_hint(1)))
+        for (int j = 0; j < lim; ++j) {
+            float8 kv = k_slm[j][lane];
+            float dec = d_slm[j];
+            float bet = b_slm[j];
+            float vv0 = bf16_to_f32(v_slm[j][rbase + 0]);
+            float vv1 = bf16_to_f32(v_slm[j][rbase + 1]);
+            float vv2 = bf16_to_f32(v_slm[j][rbase + 2]);
+            float vv3 = bf16_to_f32(v_slm[j][rbase + 3]);
+
+            s0 *= dec; s1 *= dec; s2 *= dec; s3 *= dec;
+            float d0 = q4_dot8(s0, kv);
+            float d1 = q4_dot8(s1, kv);
+            float d2 = q4_dot8(s2, kv);
+            float d3 = q4_dot8(s3, kv);
+            float m0 = sub_group_reduce_add(d0);
+            float m1 = sub_group_reduce_add(d1);
+            float m2 = sub_group_reduce_add(d2);
+            float m3 = sub_group_reduce_add(d3);
+            s0 = fma((float8)((vv0 - m0) * bet), kv, s0);
+            s1 = fma((float8)((vv1 - m1) * bet), kv, s1);
+            s2 = fma((float8)((vv2 - m2) * bet), kv, s2);
+            s3 = fma((float8)((vv3 - m3) * bet), kv, s3);
+        }
+        if (t0 + 8 < M) {
+            barrier(CLK_LOCAL_MEM_FENCE);
+        }
+    }
+
+    intel_sub_group_block_write8((global uint*)sp0, as_uint8(s0));
+    intel_sub_group_block_write8((global uint*)sp1, as_uint8(s1));
+    intel_sub_group_block_write8((global uint*)sp2, as_uint8(s2));
+    intel_sub_group_block_write8((global uint*)sp3, as_uint8(s3));
+}
+
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void qwen4_gdn_step_commit_all_bf16s(
+    global const ulong*  restrict layer_ptrs,   // [n_lin * 7]
+    global const ushort* restrict qkv_conv_all, // [n_lin, M, c_qkv] BF16
+    const int M,
+    const int Hk,
+    const int Hv,
+    const int ab_stride,
+    const int n_lin
+) {
+    int hv   = (int)get_group_id(0);
+    int vblk = (int)get_group_id(1);
+    int li   = (int)get_group_id(2);
+    if (li >= n_lin) return;
+    int lid  = (int)get_local_id(0);
+    int sg   = lid >> 4;
+    int lane = lid & 15;
+    int v0   = vblk * 32 + sg * 4;
+    int hk   = hv / (Hv / Hk);
+
+    int q_dim = Hk * 128;
+    int k_dim = Hk * 128;
+    int c_qkv = q_dim + k_dim + Hv * 128;
+
+    global const ulong*  lp       = layer_ptrs + (long)li * 7;
+    global const ushort* ab_in    = (global const ushort*)lp[3];
+    global const float*  A_log    = (global const float*)lp[4];
+    global const float*  dt_bias  = (global const float*)lp[5];
+    global ushort*       S_state  = (global ushort*)lp[6];
+    global const ushort* qkv_conv = qkv_conv_all + (long)li * M * c_qkv;
+
+    local float8 k_slm[8][16]; // 4 KiB (no q_slm needed for commit-only)
+    local float  d_slm[8];
+    local float  b_slm[8];
+    local ushort v_slm[8][32];
+
+    global ushort* sp0 = S_state + ((long)hv * 128 + v0 + 0) * 128;
+    global ushort* sp1 = S_state + ((long)hv * 128 + v0 + 1) * 128;
+    global ushort* sp2 = S_state + ((long)hv * 128 + v0 + 2) * 128;
+    global ushort* sp3 = S_state + ((long)hv * 128 + v0 + 3) * 128;
+    float8 s0 = q4_bf16_to_f32_8(intel_sub_group_block_read_us8(sp0));
+    float8 s1 = q4_bf16_to_f32_8(intel_sub_group_block_read_us8(sp1));
+    float8 s2 = q4_bf16_to_f32_8(intel_sub_group_block_read_us8(sp2));
+    float8 s3 = q4_bf16_to_f32_8(intel_sub_group_block_read_us8(sp3));
+    const float a_log_v = A_log[hv];
+    const float dt_b    = dt_bias[hv];
+
+    __attribute__((opencl_unroll_hint(1)))
+    for (int t0 = 0; t0 < M; t0 += 8) {
+        int lim = M - t0;
+        if (lim > 8) lim = 8;
+
+        if (sg < lim) {
+            int t = t0 + sg;
+            global const ushort* row_qkv = qkv_conv + (long)t * c_qkv;
+            ushort8 kp = intel_sub_group_block_read_us8(row_qkv + (long)(q_dim + hk * 128));
+            const int vbase = q_dim + k_dim + hv * 128 + vblk * 32;
+            ushort v_lo = intel_sub_group_block_read_us(row_qkv + vbase);
+            ushort v_hi = intel_sub_group_block_read_us(row_qkv + vbase + 16);
+            ushort ab_a = 0, ab_b = 0;
+            if (lane == 0) {
+                ab_a = ab_in[(long)t * ab_stride + hv];
+                ab_b = ab_in[(long)t * ab_stride + Hv + hv];
+            }
+            float a_exp = exp(a_log_v);
+            float8 kv = q4_bf16_to_f32_8(kp);
+            float k_sq = sub_group_reduce_add(q4_dot8(kv, kv));
+            kv *= rsqrt(k_sq + 1e-6f);
+            k_slm[sg][lane] = kv;
+            v_slm[sg][lane]      = v_lo;
+            v_slm[sg][lane + 16] = v_hi;
+            if (lane == 0) {
+                float a_val = bf16_to_f32(ab_a);
+                float b_val = bf16_to_f32(ab_b);
+                float x_a   = a_val + dt_b;
+                float sp    = (x_a <= 20.0f) ? log(1.0f + exp(x_a)) : x_a;
+                d_slm[sg]   = exp(-a_exp * sp);
+                b_slm[sg]   = 1.0f / (1.0f + exp(-b_val));
+            }
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+
+        const int rbase = sg * 4;
+        __attribute__((opencl_unroll_hint(1)))
+        for (int j = 0; j < lim; ++j) {
+            float8 kv = k_slm[j][lane];
+            float dec = d_slm[j];
+            float bet = b_slm[j];
+            float vv0 = bf16_to_f32(v_slm[j][rbase + 0]);
+            float vv1 = bf16_to_f32(v_slm[j][rbase + 1]);
+            float vv2 = bf16_to_f32(v_slm[j][rbase + 2]);
+            float vv3 = bf16_to_f32(v_slm[j][rbase + 3]);
+
+            s0 *= dec; s1 *= dec; s2 *= dec; s3 *= dec;
+            float d0 = q4_dot8(s0, kv);
+            float d1 = q4_dot8(s1, kv);
+            float d2 = q4_dot8(s2, kv);
+            float d3 = q4_dot8(s3, kv);
+            float m0 = sub_group_reduce_add(d0);
+            float m1 = sub_group_reduce_add(d1);
+            float m2 = sub_group_reduce_add(d2);
+            float m3 = sub_group_reduce_add(d3);
+            s0 = fma((float8)((vv0 - m0) * bet), kv, s0);
+            s1 = fma((float8)((vv1 - m1) * bet), kv, s1);
+            s2 = fma((float8)((vv2 - m2) * bet), kv, s2);
+            s3 = fma((float8)((vv3 - m3) * bet), kv, s3);
+
+            if (t0 + j + 1 < M) {
+                s0 = q4_round_bf16_f8(s0);
+                s1 = q4_round_bf16_f8(s1);
+                s2 = q4_round_bf16_f8(s2);
+                s3 = q4_round_bf16_f8(s3);
+            }
+        }
+        if (t0 + 8 < M) {
+            barrier(CLK_LOCAL_MEM_FENCE);
+        }
+    }
+
+    intel_sub_group_block_write_us8(sp0, intel_convert_bfloat168_as_ushort8(s0));
+    intel_sub_group_block_write_us8(sp1, intel_convert_bfloat168_as_ushort8(s1));
+    intel_sub_group_block_write_us8(sp2, intel_convert_bfloat168_as_ushort8(s2));
+    intel_sub_group_block_write_us8(sp3, intel_convert_bfloat168_as_ushort8(s3));
 }
 
 // =========================================================================

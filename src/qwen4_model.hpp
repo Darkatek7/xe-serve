@@ -782,6 +782,8 @@ public:
     ze_kernel_handle_t k_gdn_step_pipe_= nullptr;
     ze_kernel_handle_t k_gdn_step_m8_  = nullptr;
     ze_kernel_handle_t k_gdn_conv_m8_  = nullptr;
+    ze_kernel_handle_t k_gdn_conv_commit_all_ = nullptr;
+    ze_kernel_handle_t k_gdn_step_commit_all_ = nullptr;
     ze_kernel_handle_t k_gdn_core_m1_  = nullptr;
     ze_kernel_handle_t k_gdn_core_m1_exl3_ = nullptr;
     ze_kernel_handle_t k_gdn_core_m4_  = nullptr;
@@ -1290,8 +1292,10 @@ public:
     ze_command_list_handle_t graph_verify_tree_[kGraphSlots][kMaxSingleVerifyM + 1][6][2]{};
     ze_command_list_handle_t graph_commit_[kGraphSlots][32][kMaxSingleVerifyM + 1]{}; // slot, first verify row (0..31), committed rows (1..16)
     ze_command_list_handle_t graph_commit_batch_[kMsRows + 1]{}; // batched commit_verify_batch graph per n_slots (1..32)
-    ze_command_list_handle_t graph_mtp1_[kGraphSlots][6][2]{};
-    ze_command_list_handle_t graph_mtp0_[kGraphSlots][9][6][2]{};
+    ze_command_list_handle_t graph_mtp1_[kGraphSlots][6][3]{};
+    ze_command_list_handle_t graph_mtp0_[kGraphSlots][9][6][3]{};
+    void* d_gdn_commit_ptrs_[kGraphSlots]{};
+    int   gdn_commit_lin_layers_ = 0;
     struct OffloadReplayGraph {
         std::vector<ze_command_list_handle_t> spine_cls, routed_cls;
         ze_command_list_handle_t tail_cl = nullptr;
@@ -2063,22 +2067,24 @@ private:
     }
     void launch_qsa_output(const Q4LayerWeights& lw, void* out, int M, int width, bool fuse_had, bool exact_m1 = false);
     void launch_gdn_output(const Q4LayerWeights& lw, int M, int z_off, int in_stride, int Hv, bool fuse_had, void* out_buf = nullptr, bool exact_m1 = false);
-    void enqueue_lm_head(void* h_final, int M, bool use_shadow_draft, bool compute_topk);
+    void enqueue_lm_head(void* h_final, int M, bool use_shadow_draft, bool compute_topk, bool skip_argmax = false);
     // lm_head LoRA: logits += scale * B @ (A @ h) in FP32, then a fresh argmax over the corrected logits.
     void launch_lora_lm_head_delta(const void* h_final, int M, int eff_V);
     void launch_loop_entry(int pass_idx, void* A, void* S_prev, void* out_bf16, int rows);
     void launch_loop_mixer(int pass_idx, int mixer_idx, void* X_inout, void* S_prev, int rows);
     void ensure_prefill_slice_stash();
+    void ensure_gdn_commit_ptrs();
     void enqueue_step_body(int M, int bucket, bool compute_lm_head, bool is_verify, bool compute_topk,
                            bool replayable = false, int slice_layer_begin = -1, int slice_layer_end = -1,
                            void* offload_hooks = nullptr);
     void enqueue_commit_body(int n_commit, int verify_row = 0);
-    void enqueue_mtp_body(int M, int bucket, bool from_target_h, bool compute_lm_head, bool compute_topk);
+    void enqueue_mtp_body(int M, int bucket, bool from_target_h, bool compute_lm_head, bool compute_topk,
+                          bool skip_argmax = false);
     ze_command_list_handle_t get_or_record_m1_graph(int bucket, bool compute_topk);
     ze_command_list_handle_t get_or_record_verify_graph(int M, int bucket, bool compute_topk);
     ze_command_list_handle_t get_or_record_commit_graph(int n_commit, int verify_row = 0);
-    ze_command_list_handle_t get_or_record_mtp1_graph(int bucket, bool compute_topk);
-    ze_command_list_handle_t get_or_record_mtp0_graph(int M, int bucket, bool compute_topk);
+    ze_command_list_handle_t get_or_record_mtp1_graph(int bucket, bool compute_topk, bool skip_argmax = false);
+    ze_command_list_handle_t get_or_record_mtp0_graph(int M, int bucket, bool compute_topk, bool skip_argmax = false);
 };
 
 

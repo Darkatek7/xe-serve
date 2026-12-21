@@ -1622,7 +1622,8 @@ static int run_qwen3_hybrid_session(xe2::Qwen3HybridEngine& engine,
                 int d0_greedy = 0;
                 engine.mtp_forward(last_accepted_toks.data(), last_accepted_pos.data(),
                                    (int)last_accepted_toks.size(), /*from_target_h=*/true,
-                                   &d0_greedy, /*compute_lm_head=*/true, /*compute_topk=*/use_gpu_topk);
+                                   (sample_draft && use_gpu_topk) ? nullptr : &d0_greedy,
+                                   /*compute_lm_head=*/true, /*compute_topk=*/use_gpu_topk);
                 if (!sample_draft) {
                     draft_toks[0] = d0_greedy;
                 } else if (use_gpu_topk) {
@@ -1650,7 +1651,8 @@ static int run_qwen3_hybrid_session(xe2::Qwen3HybridEngine& engine,
                         int dt = draft_toks[d - 1];
                         int dg = 0;
                         engine.mtp_forward(&dt, &dp, 1, /*from_target_h=*/false,
-                                           &dg, /*compute_lm_head=*/!is_suf, /*compute_topk=*/(!is_suf && use_gpu_topk));
+                                           (sample_draft && use_gpu_topk) ? nullptr : &dg,
+                                           /*compute_lm_head=*/!is_suf, /*compute_topk=*/(!is_suf && use_gpu_topk));
                         if (!is_suf) {
                             if (!sample_draft) {
                                 draft_toks[d] = dg;
@@ -5917,7 +5919,8 @@ static int run_qwen4_session(EngineT& engine,
             int d0_greedy = 0;
             engine.mtp_forward(last_accepted_toks.data(), last_accepted_pos.data(),
                                (int)last_accepted_toks.size(), /*from_target_h=*/true,
-                               &d0_greedy, /*compute_lm_head=*/true, /*compute_topk=*/use_gpu_topk);
+                               (sample_draft && use_gpu_topk) ? nullptr : &d0_greedy,
+                               /*compute_lm_head=*/true, /*compute_topk=*/use_gpu_topk);
             if (!sample_draft) {
                 draft_toks[0] = d0_greedy;
             } else if (use_gpu_topk) {
@@ -5958,7 +5961,8 @@ static int run_qwen4_session(EngineT& engine,
                     int dt = draft_toks[d - 1];
                     int dg = 0;
                     engine.mtp_forward(&dt, &dp, 1, /*from_target_h=*/false,
-                                       &dg, /*compute_lm_head=*/!is_suf, /*compute_topk=*/(!is_suf && use_gpu_topk));
+                                       (sample_draft && use_gpu_topk) ? nullptr : &dg,
+                                       /*compute_lm_head=*/!is_suf, /*compute_topk=*/(!is_suf && use_gpu_topk));
                     if (!is_suf) {
                         if (!sample_draft) {
                             draft_toks[d] = dg;

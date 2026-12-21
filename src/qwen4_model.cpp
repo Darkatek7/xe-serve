@@ -3285,6 +3285,12 @@ Qwen4Engine::~Qwen4Engine() {
         if (d_ep_flags_) { l0_.free_device(d_ep_flags_, 64); d_ep_flags_ = nullptr; }
         if (d_ep_recv_) { l0_.free_device(d_ep_recv_, ep_recv_bytes_); d_ep_recv_ = nullptr; }
         if (h_ep_host_) { l0_.free_host(h_ep_host_); h_ep_host_ = nullptr; }
+        if (gdn_commit_lin_layers_ > 0) {
+            const size_t cbytes = (size_t)gdn_commit_lin_layers_ * 7u * sizeof(uint64_t);
+            for (int s = 0; s < kGraphSlots; ++s) {
+                if (d_gdn_commit_ptrs_[s]) { l0_.free_device(d_gdn_commit_ptrs_[s], cbytes); d_gdn_commit_ptrs_[s] = nullptr; }
+            }
+        }
     } catch (...) {}
     if (moe_slots_ > 0 && (moe_stats_.hits + moe_stats_.misses + moe_stats_.pre_hits + moe_stats_.pre_misses +
                            moe_cpu_cold_stats_.cpu_evals) > 0) {
@@ -3526,6 +3532,14 @@ void Qwen4Engine::load_kernels(const std::string& kdir) {
     k_gdn_step_pipe_= l0_.get_kernel(mod_q4_128_, "qwen4_gdn_step_pipelined_f32");
     k_gdn_step_m8_  = l0_.get_kernel(mod_q4_128_, "qwen4_gdn_step_m8_f32");
     k_gdn_conv_m8_  = l0_.get_kernel(mod_q4_128_, "qwen4_gdn_conv_silu_m8_bf16");
+    k_gdn_conv_commit_all_ = l0_.try_get_kernel(mod_q4_128_, "qwen4_gdn_conv_silu_commit_all_bf16");
+    k_gdn_step_commit_all_ = l0_.try_get_kernel(mod_q4_128_, "qwen4_gdn_step_commit_all_f32");
+    if (k_gdn_conv_commit_all_ || k_gdn_step_commit_all_) {
+        const ze_kernel_indirect_access_flags_t ind =
+            ZE_KERNEL_INDIRECT_ACCESS_FLAG_DEVICE | ZE_KERNEL_INDIRECT_ACCESS_FLAG_HOST | ZE_KERNEL_INDIRECT_ACCESS_FLAG_SHARED;
+        if (k_gdn_conv_commit_all_) ze_check(zeKernelSetIndirectAccess(k_gdn_conv_commit_all_, ind), "zeKernelSetIndirectAccess(gdn_conv_commit_all)");
+        if (k_gdn_step_commit_all_) ze_check(zeKernelSetIndirectAccess(k_gdn_step_commit_all_, ind), "zeKernelSetIndirectAccess(gdn_step_commit_all)");
+    }
     k_gdn_core_m1_  = l0_.try_get_kernel(mod_q4_128_, "qwen4_gdn_decode_core_m1");
     k_gdn_core_m4_  = l0_.try_get_kernel(mod_q4_128_, "qwen4_gdn_core_m4");
     k_gdn_core_m8_  = l0_.try_get_kernel(mod_q4_128_, "qwen4_gdn_core_m8");
@@ -3593,6 +3607,12 @@ void Qwen4Engine::load_kernels(const std::string& kdir) {
         k_gdn_wy_recur_v2_ = l0_.try_get_kernel(mod_q4_,     "qwen4_gdn_wy_recur_c64_bf16s_v2");
         k_gdn_step_pipe_ = l0_.try_get_kernel(mod_q4_128_, "qwen4_gdn_step_pipelined_bf16s");
         k_gdn_step_m8_   = l0_.try_get_kernel(mod_q4_128_, "qwen4_gdn_step_m8_bf16s");
+        k_gdn_step_commit_all_ = l0_.try_get_kernel(mod_q4_128_, "qwen4_gdn_step_commit_all_bf16s");
+        if (k_gdn_step_commit_all_) {
+            const ze_kernel_indirect_access_flags_t ind =
+                ZE_KERNEL_INDIRECT_ACCESS_FLAG_DEVICE | ZE_KERNEL_INDIRECT_ACCESS_FLAG_HOST | ZE_KERNEL_INDIRECT_ACCESS_FLAG_SHARED;
+            ze_check(zeKernelSetIndirectAccess(k_gdn_step_commit_all_, ind), "zeKernelSetIndirectAccess(gdn_step_commit_all_bf16s)");
+        }
         k_gdn_core_m1_   = l0_.try_get_kernel(mod_q4_128_, "qwen4_gdn_decode_core_m1_bf16s");
         k_gdn_core_m1_exl3_ = l0_.try_get_kernel(mod_q4_128_, "qwen4_gdn_decode_core_m1_bf16s_exl3");
         k_gdn_core_m4_   = l0_.try_get_kernel(mod_q4_128_, "qwen4_gdn_core_m4_bf16s");
@@ -4857,7 +4877,7 @@ void Qwen4Engine::load_config_and_weights(const std::string& model_dir, const st
         if (raw_mtp_cols != nullptr && std::string_view(raw_mtp_cols) != "0") {
             if (!lm_head_exl3_.is_exl3 || has_shadow_lm_head_)
                 throw std::invalid_argument("XE_EXL3_MTP_COLS requires an EXL3 head without a shadow head on rank 0");
-            exl3_draft_cols_ = q4_exl3_mtp_cols(raw_mtp_cols, vocab_local_);
+            exl3_draft_cols_ = q4_exl3_mtp_cols(raw_mtp_cols, vocab_local_, /*allow_full_m1=*/!mtp_batch_draft_);
         } else if (raw_mtp_cols == nullptr && lm_head_exl3_.is_exl3 && !has_shadow_lm_head_) {
             // Safe draft-vocab shortlist for large-vocab EXL3 heads (target verify always runs full vocab, ndiff = 0).
             // Enabled on single-GPU, --tp 2, --ep 2, and final --pp stage (pp_back() checked above).
@@ -14312,11 +14332,12 @@ int Qwen4Engine::forward_prefill_layer_major(const int* tok_ids, int pos0, int n
 }
 
 
-void Qwen4Engine::enqueue_lm_head(void* h_final, int M, bool use_shadow_draft, bool compute_topk) {
+void Qwen4Engine::enqueue_lm_head(void* h_final, int M, bool use_shadow_draft, bool compute_topk, bool skip_argmax) {
     if (M < 1 || M > max_decode_batch_) {
         throw std::runtime_error("Fail-closed: enqueue_lm_head M=" + std::to_string(M) +
                                  " outside 1.." + std::to_string(max_decode_batch_));
     }
+    const bool drop_argmax = skip_argmax && compute_topk && use_shadow_draft && !env_flag_on("XE_NO_MTP_DRAFT_OPT");
     const bool shadow_draft_ok = use_shadow_draft && has_shadow_lm_head_ && M >= 1 && M <= kQ4ExactVerifyRows;
     int eff_V = shadow_draft_ok ? lm_head_draft_.N : vocab_local_;
     if (tp_size_ > 1 && !use_shadow_draft) compute_topk = true;
@@ -14326,18 +14347,21 @@ void Qwen4Engine::enqueue_lm_head(void* h_final, int M, bool use_shadow_draft, b
         const int tot = M * eff_V;
         l0_.launch(k_bf16_to_f32_, (uint32_t)((tot + 255) / 256), 1, 1, 256, 1, 1,
                    d_draft_logits_bf16_, d_logits_, tot);
-        const int argmax_wg = argmax_stage1_groups(eff_V);
-        l0_.launch(k_argmax_s1_, (uint32_t)argmax_wg, (uint32_t)M, 1, 256, 1, 1,
-                   d_logits_, d_wg_max_val_, d_wg_max_idx_, eff_V, argmax_wg);
-        l0_.launch(k_argmax_s2_, (uint32_t)M, 1, 1, 256, 1, 1,
-                   d_wg_max_val_, d_wg_max_idx_, d_out_tok_, argmax_wg);
+        if (!drop_argmax) {
+            const int argmax_wg = argmax_stage1_groups(eff_V);
+            l0_.launch(k_argmax_s1_, (uint32_t)argmax_wg, (uint32_t)M, 1, 256, 1, 1,
+                       d_logits_, d_wg_max_val_, d_wg_max_idx_, eff_V, argmax_wg);
+            l0_.launch(k_argmax_s2_, (uint32_t)M, 1, 1, 256, 1, 1,
+                       d_wg_max_val_, d_wg_max_idx_, d_out_tok_, argmax_wg);
+        }
     } else if (lm_head_exl3_.is_exl3) {
         // Only proposals can use a prefix. Verification always sees the full target.
         const int draft_cols = use_shadow_draft ? exl3_draft_cols_ : 0;
         if (draft_cols) eff_V = draft_cols;
         launch_exl3_lm_head_logits(h_final, d_logits_, M, draft_cols);
         // On TP>1 target forward, merge_rank_topk reads d_topk_{val,idx}_ only and ignores d_out_tok_.
-        if (!(compute_topk && tp_size_ > 1 && !use_shadow_draft)) {
+        // On sampled MTP drafts, skip_argmax avoids redundant argmax launches when only top-64 is read.
+        if (!(compute_topk && tp_size_ > 1 && !use_shadow_draft) && !drop_argmax) {
             const int argmax_wg = argmax_stage1_groups(eff_V);
             l0_.launch(k_argmax_s1_, (uint32_t)argmax_wg, (uint32_t)M, 1, 256, 1, 1,
                        d_logits_, d_wg_max_val_, d_wg_max_idx_, eff_V, argmax_wg);
@@ -16332,6 +16356,41 @@ void Qwen4Engine::prefill_chunk_layer_slice(const int* tok_ids, const int* posit
     }
 }
 
+void Qwen4Engine::ensure_gdn_commit_ptrs() {
+    if (active_slot_ < 0 || active_slot_ >= kGraphSlots) return;
+    if (d_gdn_commit_ptrs_[active_slot_] != nullptr) return;
+    if (!k_gdn_conv_commit_all_ || !k_gdn_step_commit_all_ || env_flag_on("XE_NO_FAST_COMMIT_VERIFY")) return;
+    std::vector<uint64_t> ptrs;
+    const int L = total_state_layers();
+    ptrs.reserve((size_t)L * 7u);
+    int n_lin = 0;
+    for (int li = 0; li < L; ++li) {
+        const auto& lw = state_layer(li);
+        if (!lw.is_linear) continue;
+        if (!lw.raw_qkv_save || !lw.conv1d_w || !lw.conv_ring || !lw.ab_save || !lw.A_log || !lw.dt_bias || !lw.S_state) {
+            return;
+        }
+        ptrs.push_back(reinterpret_cast<uint64_t>(lw.raw_qkv_save));
+        ptrs.push_back(reinterpret_cast<uint64_t>(lw.conv1d_w));
+        ptrs.push_back(reinterpret_cast<uint64_t>(lw.conv_ring));
+        ptrs.push_back(reinterpret_cast<uint64_t>(lw.ab_save));
+        ptrs.push_back(reinterpret_cast<uint64_t>(lw.A_log));
+        ptrs.push_back(reinterpret_cast<uint64_t>(lw.dt_bias));
+        ptrs.push_back(reinterpret_cast<uint64_t>(lw.S_state));
+        ++n_lin;
+    }
+    if (n_lin == 0) return;
+    if (gdn_commit_lin_layers_ == 0) gdn_commit_lin_layers_ = n_lin;
+    if (n_lin != gdn_commit_lin_layers_) return;
+    const size_t bytes = ptrs.size() * sizeof(uint64_t);
+    void* d_tbl = l0_.alloc_device(bytes, 64);
+    l0_.drain_deferred();
+    l0_.h2d(d_tbl, ptrs.data(), bytes);
+    l0_.sync();
+    imm_dirty_ = false;
+    d_gdn_commit_ptrs_[active_slot_] = d_tbl;
+}
+
 void Qwen4Engine::enqueue_commit_body(int n_commit, int verify_row) {
     // Explicit barrier so back-to-back deferred multi-slot commits on the replay queue never overlap d_positions_/scratch.
     l0_.barrier();
@@ -16344,6 +16403,23 @@ void Qwen4Engine::enqueue_commit_body(int n_commit, int verify_row) {
                         lw.ple_conv1d_w, lw.ple_conv_ring, d_dummy_, d_positions_, n_commit, cfg_.hc_dim(), 1, commit_only_1);
     }
     int Hk = gdn_hk_local_, Hv = gdn_hv_local_, ab_stride = 2 * Hv, c_qkv = 2 * Hk * cfg_.gdn_k_head_dim + Hv * cfg_.gdn_v_head_dim, z0 = 0;
+    static const bool no_fast_commit = env_flag_on("XE_NO_FAST_COMMIT_VERIFY");
+    const bool fast_commit_all = !no_fast_commit && k_gdn_conv_commit_all_ != nullptr &&
+                                 k_gdn_step_commit_all_ != nullptr && active_slot_ >= 0 &&
+                                 active_slot_ < kGraphSlots && d_gdn_commit_ptrs_[active_slot_] != nullptr &&
+                                 gdn_commit_lin_layers_ > 0 && n_commit >= 1 && n_commit <= 12 &&
+                                 (size_t)gdn_commit_lin_layers_ * (size_t)n_commit <= (size_t)max_batch_;
+    if (fast_commit_all) {
+        l0_.launch(k_gdn_conv_commit_all_, (uint32_t)((c_qkv + 255) / 256), (uint32_t)n_commit,
+                   (uint32_t)gdn_commit_lin_layers_, 256u, 1u, 1u,
+                   d_gdn_commit_ptrs_[active_slot_], d_qkv_conv_, d_positions_,
+                   n_commit, c_qkv, gdn_commit_lin_layers_);
+        l0_.launch(k_gdn_step_commit_all_, (uint32_t)Hv, 4u, (uint32_t)gdn_commit_lin_layers_,
+                   128u, 1u, 1u,
+                   d_gdn_commit_ptrs_[active_slot_], d_qkv_conv_,
+                   n_commit, Hk, Hv, ab_stride, gdn_commit_lin_layers_);
+        return;
+    }
     int commit_ring = 1, save_raw = 0, commit_state = 1, write_out = 0;
     for (int li = 0; li < total_state_layers(); ++li) {
         const auto& lw = state_layer(li);
@@ -16391,6 +16467,7 @@ void Qwen4Engine::commit_verify(const int* tok_ids, int pos0, int n_commit, bool
         moe_commit_verify_rows(bits << (uint32_t)verify_row);
     }
     stage_commit_positions(tok_ids, pos0, n_commit);
+    ensure_gdn_commit_ptrs();
     if (use_graph_replay_ && !l0_.ts_enabled_ && verify_row < 32 && n_commit <= max_c) {
         if (imm_dirty_) { l0_.sync(); imm_dirty_ = false; }
         ze_command_list_handle_t g = get_or_record_commit_graph(n_commit, verify_row);
@@ -16522,7 +16599,8 @@ void Qwen4Engine::ts_dump_commit(int n_commit, std::chrono::steady_clock::time_p
     l0_.ts_dump(tag, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
 }
 
-void Qwen4Engine::enqueue_mtp_body(int M, int bucket, bool from_target_h, bool compute_lm_head, bool compute_topk) {
+void Qwen4Engine::enqueue_mtp_body(int M, int bucket, bool from_target_h, bool compute_lm_head, bool compute_topk,
+                                   bool skip_argmax) {
     step_decode_rows_ = q4_step_decode_rows(/*decode_step=*/true, max_decode_batch_);
     const int H = cfg_.hidden_size;
     // Recorded decode graphs always bind bank zero. Only large immediate prompt
@@ -16579,25 +16657,30 @@ void Qwen4Engine::enqueue_mtp_body(int M, int bucket, bool from_target_h, bool c
     if (!compute_lm_head) return;
 
     launch_hc(mtp_mixer_, last_hc, nullptr, nullptr, false, d_mixed_, nullptr, 1);
-    enqueue_lm_head(d_mixed_, 1, /*use_shadow_draft=*/true, compute_topk);
-    l0_.d2h(h_out_tok_, d_out_tok_, sizeof(int));
+    const bool drop_argmax = skip_argmax && compute_topk && !env_flag_on("XE_NO_MTP_DRAFT_OPT");
+    enqueue_lm_head(d_mixed_, 1, /*use_shadow_draft=*/true, compute_topk, drop_argmax);
+    if (!drop_argmax) {
+        l0_.d2h(h_out_tok_, d_out_tok_, sizeof(int));
+    }
 }
 
-ze_command_list_handle_t Qwen4Engine::get_or_record_mtp1_graph(int bucket, bool compute_topk) {
-    auto& graph = graph_mtp1_[active_slot_][bucket][compute_topk ? 1 : 0];
+ze_command_list_handle_t Qwen4Engine::get_or_record_mtp1_graph(int bucket, bool compute_topk, bool skip_argmax) {
+    const int mode = compute_topk ? (skip_argmax ? 2 : 1) : 0;
+    auto& graph = graph_mtp1_[active_slot_][bucket][mode];
     if (graph != nullptr) return graph;
     auto cl = l0_.begin_record();
-    enqueue_mtp_body(1, bucket, /*from_target_h=*/false, /*compute_lm_head=*/true, compute_topk);
+    enqueue_mtp_body(1, bucket, /*from_target_h=*/false, /*compute_lm_head=*/true, compute_topk, skip_argmax);
     l0_.end_record(cl);
     graph = cl;
     return cl;
 }
 
-ze_command_list_handle_t Qwen4Engine::get_or_record_mtp0_graph(int M, int bucket, bool compute_topk) {
-    auto& graph = graph_mtp0_[active_slot_][M][bucket][compute_topk ? 1 : 0];
+ze_command_list_handle_t Qwen4Engine::get_or_record_mtp0_graph(int M, int bucket, bool compute_topk, bool skip_argmax) {
+    const int mode = compute_topk ? (skip_argmax ? 2 : 1) : 0;
+    auto& graph = graph_mtp0_[active_slot_][M][bucket][mode];
     if (graph != nullptr) return graph;
     auto cl = l0_.begin_record();
-    enqueue_mtp_body(M, bucket, /*from_target_h=*/true, /*compute_lm_head=*/true, compute_topk);
+    enqueue_mtp_body(M, bucket, /*from_target_h=*/true, /*compute_lm_head=*/true, compute_topk, skip_argmax);
     l0_.end_record(cl);
     graph = cl;
     return cl;
@@ -16640,10 +16723,13 @@ void Qwen4Engine::mtp_forward(const int* tok_ids, const int* positions, int M, b
     if (use_vis) mrope_pool_prev_ = vision_ctx_.rotary_position(mtp_pos[0] & ~3);
     ensure_slot_kv_capacity(active_slot_, mtp_pos[M - 1] + 1);
     int bucket = depth_bucket(mtp_pos[M - 1]);
-    if (use_graph_replay_ && !mrope_step_active_ && !from_target_h && M == 1 && compute_lm_head) {
+    static const bool no_mtp_opt = env_flag_on("XE_NO_MTP_DRAFT_OPT");
+    static const bool ts_mtp = env_flag_on("XE_TS_MTP");
+    const bool skip_argmax = compute_lm_head && compute_topk && out_next_tok == nullptr && !no_mtp_opt;
+    if (use_graph_replay_ && !(l0_.ts_enabled_ && ts_mtp) && !mrope_step_active_ && !from_target_h && M == 1 && compute_lm_head) {
         try {
             if (imm_dirty_) { l0_.sync(); imm_dirty_ = false; }
-            l0_.execute_recorded(get_or_record_mtp1_graph(bucket, compute_topk));
+            l0_.execute_recorded(get_or_record_mtp1_graph(bucket, compute_topk, skip_argmax));
             topk_ready_ = compute_topk;
             if (out_next_tok) *out_next_tok = h_out_tok_[0];
             return;
@@ -16652,10 +16738,10 @@ void Qwen4Engine::mtp_forward(const int* tok_ids, const int* positions, int M, b
             throw;
         }
     }
-    if (use_graph_replay_ && !mrope_step_active_ && from_target_h && M >= 1 && M <= std::min(max_decode_batch_, 8) && compute_lm_head) {
+    if (use_graph_replay_ && !(l0_.ts_enabled_ && ts_mtp) && !mrope_step_active_ && from_target_h && M >= 1 && M <= std::min(max_decode_batch_, 8) && compute_lm_head) {
         try {
             if (imm_dirty_) { l0_.sync(); imm_dirty_ = false; }
-            l0_.execute_recorded(get_or_record_mtp0_graph(M, bucket, compute_topk));
+            l0_.execute_recorded(get_or_record_mtp0_graph(M, bucket, compute_topk, skip_argmax));
             topk_ready_ = compute_topk;
             if (out_next_tok) *out_next_tok = h_out_tok_[0];
             return;
@@ -16665,8 +16751,15 @@ void Qwen4Engine::mtp_forward(const int* tok_ids, const int* positions, int M, b
         }
     }
     try {
-        enqueue_mtp_body(M, bucket, from_target_h, compute_lm_head, compute_topk);
+        const auto t_mtp0 = std::chrono::steady_clock::now();
+        if (l0_.ts_enabled_ && ts_mtp) l0_.ts_begin();
+        enqueue_mtp_body(M, bucket, from_target_h, compute_lm_head, compute_topk, skip_argmax);
         l0_.sync();
+        if (l0_.ts_enabled_ && ts_mtp) {
+            char tag[64];
+            std::snprintf(tag, sizeof(tag), "mtp M=%d from_h=%d bkt=%d lmh=%d", M, from_target_h ? 1 : 0, bucket, compute_lm_head ? 1 : 0);
+            l0_.ts_dump(tag, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_mtp0).count());
+        }
     } catch (...) {
         recover_step_on_error(false);
         throw;
@@ -17659,6 +17752,7 @@ void Qwen4Engine::finish_forward_batch_sync(int M, bool compute_lm_head, bool is
 void Qwen4Engine::submit_commit_async(int n_commit, int verify_row) {
     check_not_poisoned();
     const int max_c = std::min(max_decode_batch_, kMaxSingleVerifyM);
+    ensure_gdn_commit_ptrs();
     if (use_graph_replay_ && !l0_.ts_enabled_ &&
         verify_row >= 0 && verify_row < 32 && n_commit >= 1 && n_commit <= max_c) {
         if (imm_dirty_) { l0_.sync(); imm_dirty_ = false; }

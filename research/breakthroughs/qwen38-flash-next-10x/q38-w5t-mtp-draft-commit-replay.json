@@ -1,0 +1,168 @@
+{
+  "track": "Q38-W5-T",
+  "branch": "perf/q38-w5t-mtp-draft-commit-replay-turbo",
+  "base_commit": "ebe780be",
+  "model": "Qwen3.8-Flash-Next-EXL3-2.50bpw",
+  "hardware": "2x Intel Arc Pro B70 (bmg_g31, 608 GB/s GDDR6/GPU, direct P2P VRAM)",
+  "config": {
+    "tp": 2,
+    "devices": "0,1",
+    "kv_quant": "k8v4",
+    "max_seq": 65536,
+    "vision": false,
+    "prefix_cache": false,
+    "ngram_residency": "nvme",
+    "env": {
+      "XE_GDN_SSTATE": "bf16"
+    },
+    "sampling": {
+      "temperature": 1.0,
+      "top_p": 0.95,
+      "top_k": 20,
+      "max_tokens": 128,
+      "max_concurrent": 1,
+      "n_trials": 3
+    }
+  },
+  "status": {
+    "round1_commit_batch_and_skip_argmax": "live_gpu_verified",
+    "round2_pre_fc_norms_vec_and_allow_full_m1": "build_0spill_cpu_verified_live_sweep_pending_host_recovery",
+    "rebase_onto_main": "pending_ocloc_host_recovery"
+  },
+  "rollback_env_flags": {
+    "batched_commit_verify": "XE_NO_FAST_COMMIT_VERIFY=1",
+    "skip_argmax_and_mtp_opt": "XE_NO_MTP_DRAFT_OPT=1",
+    "mtp_ts_diag": "XE_TS_MTP=1"
+  },
+  "ts_profile_commit_verify": {
+    "before": {
+      "launches": 73,
+      "n2": {"gpu_active_ms": 0.291, "gpu_span_ms": 2.340, "gaps_ms": 2.048, "host_wall_ms": 3.446},
+      "n3": {"gpu_active_ms": 0.303, "gpu_span_ms": 0.399, "gaps_ms": 0.097, "host_wall_ms": 1.080},
+      "n4": {"gpu_active_ms": 0.316, "gpu_span_ms": 0.412, "gaps_ms": 0.096, "host_wall_ms": 1.277}
+    },
+    "after": {
+      "launches": 3,
+      "n2": {"gpu_active_ms": 0.090, "gpu_span_ms": 0.096, "gaps_ms": 0.006, "host_wall_ms": 0.918},
+      "n3": {"gpu_active_ms": 0.099, "gpu_span_ms": 0.104, "gaps_ms": 0.006, "host_wall_ms": 0.587},
+      "n4": {"gpu_active_ms": 0.104, "gpu_span_ms": 0.110, "gaps_ms": 0.006, "host_wall_ms": 0.541}
+    },
+    "cli_mtp_k3_commit_ms": {
+      "before": 1.32,
+      "after": 0.55,
+      "speedup": 2.40
+    }
+  },
+  "ts_profile_mtp_round1": {
+    "m1_from_h0_opt": {
+      "launches": 54,
+      "gpu_active_ms": 0.928,
+      "gpu_span_ms": 1.017,
+      "gaps_ms": 0.089,
+      "host_wall_ms": 1.065,
+      "top_kernels_ms": {
+        "exl3_mul1_lmhead_dec_b12_ha": 0.472,
+        "exl3_mul1_dense_dec_b12": 0.064,
+        "exl3_mul1_dense_dec_sk_b12": 0.059,
+        "qwen4_topk64_s1_fast": 0.043,
+        "exl3_mul1_moe_dec_b8": 0.037,
+        "qwen4_mtp_pre_fc_norms_bf16": 0.035,
+        "qwen4_topk64_s2_fast": 0.026
+      }
+    },
+    "m1_from_h1_opt": {
+      "launches": 54,
+      "gpu_active_ms": 0.914,
+      "gpu_span_ms": 1.001,
+      "gaps_ms": 0.087,
+      "host_wall_ms": 1.685
+    },
+    "m3_from_h1_opt": {
+      "launches": 57,
+      "gpu_active_ms": 1.062,
+      "gpu_span_ms": 1.177,
+      "gaps_ms": 0.116,
+      "host_wall_ms": 1.231
+    }
+  },
+  "serve_tps_round1": {
+    "note": "Concurrent I/O caused large synchronous --ngram-residency nvme gather= spikes (36-42 ms quiet, 238-1884 ms contended). See host_profile_sync_ms for NVMe-independent GPU wait times.",
+    "opt_k3": {
+      "prose_4k": {"median": 170.05, "trials": [170.05, 173.86, 146.02], "accept_rate": 70.83, "draft_rounds": 40},
+      "prose_16k": {"median": 165.30, "trials": [165.30, 167.98, 163.02], "accept_rate": 69.67, "draft_rounds": 41}
+    },
+    "base_k3": {
+      "prose_4k": {"median": 174.24, "trials": [174.24, 179.13, 149.88], "accept_rate": 70.83, "draft_rounds": 40},
+      "prose_16k": {"median": 165.91, "trials": [168.14, 165.91, 161.99], "accept_rate": 69.67, "draft_rounds": 41}
+    },
+    "opt_k4": {
+      "prose_4k": {"median": 170.40, "trials": [175.50, 170.40, 166.13], "accept_rate": 62.94, "draft_rounds": 36},
+      "prose_16k": {"median": 146.45, "trials": [146.45, 155.87, 132.15], "accept_rate": 53.80, "draft_rounds": 40}
+    },
+    "base_k4": {
+      "prose_4k": {"median": 110.35, "trials": [110.35, 113.26, 96.32], "accept_rate": 62.94, "draft_rounds": 36},
+      "prose_16k": {"median": 100.19, "trials": [85.32, 132.31, 100.19], "accept_rate": 53.80, "draft_rounds": 40}
+    },
+    "opt_k5": {
+      "prose_4k": {"median": 114.67, "trials": [114.67, 121.89, 100.69], "accept_rate": 55.76, "draft_rounds": 34},
+      "prose_16k": {"median": 115.23, "trials": [95.83, 117.92, 115.23], "accept_rate": 40.29, "draft_rounds": 42}
+    },
+    "base_k5": {
+      "prose_4k": {"median": 112.71, "trials": [117.20, 112.71, 100.36], "accept_rate": 55.76, "draft_rounds": 34},
+      "prose_16k": {"median": 128.13, "trials": [94.85, 134.37, 128.13], "accept_rate": 40.29, "draft_rounds": 42}
+    },
+    "opt_k6": {
+      "prose_4k": {"median": 101.02, "trials": [105.87, 73.44, 101.02], "accept_rate": 43.69, "draft_rounds": 35},
+      "prose_16k": {"median": 48.08, "trials": [46.15, 48.08, 48.36], "accept_rate": 43.96, "draft_rounds": 35}
+    },
+    "base_k6": {
+      "prose_4k": {"median": 109.74, "trials": [109.19, 124.99, 109.74], "accept_rate": 43.69, "draft_rounds": 35},
+      "prose_16k": {"median": 94.12, "trials": [87.00, 94.12, 108.53], "accept_rate": 43.96, "draft_rounds": 35}
+    },
+    "opt_code_k4_s5": {
+      "code": {"median": 187.53, "trials": [159.18, 211.74, 187.53], "accept_rate": 61.59, "draft_rounds": 33}
+    },
+    "base_code_k4_s5": {
+      "code": {"median": 131.87, "trials": [81.81, 131.87, 152.19], "accept_rate": 61.59, "draft_rounds": 33}
+    },
+    "opt_code_k5_s5": {
+      "code": {"median": 160.02, "trials": [130.51, 192.83, 160.02], "accept_rate": 59.63, "draft_rounds": 30}
+    },
+    "base_code_k5_s5": {
+      "code": {"median": 183.35, "trials": [169.20, 183.35, 186.19], "accept_rate": 59.63, "draft_rounds": 30}
+    }
+  },
+  "host_profile_sync_ms": {
+    "k3_prose_4k_trial1": {"before": 717.60, "after": 713.05},
+    "k3_prose_16k_trial0": {"before": 691.67, "after": 688.67},
+    "k4_prose_4k_trial0": {"before": 733.43, "after": 710.18},
+    "k4_prose_16k_trial0": {"before": 775.47, "after": 762.69},
+    "code_k4_s5_trial0": {"before": 597.12, "after": 578.68},
+    "code_k4_s5_trial1": {"before": 505.11, "after": 492.24},
+    "code_k4_s5_trial2": {"before": 540.20, "after": 530.22},
+    "k6_prose_16k_trial0": {"before": 839.22, "after": 824.95}
+  },
+  "greedy_parity": {
+    "max_tokens": 64,
+    "opt_plain_eq_base_plain": true,
+    "opt_plain_chars": 351,
+    "opt_k3_eq_base_k3": true,
+    "opt_k3_chars": 344,
+    "opt_k5_eq_base_k5": true,
+    "opt_k5_chars": 344,
+    "opt_code_k5_s5_eq_base_code_k5_s5": true,
+    "opt_code_k5_s5_chars": 344,
+    "baseline_note": "On ebe780be, base_plain and base_k3 diverge at char 288 (351 vs 344 chars)."
+  },
+  "gates": {
+    "qwen4_ops_0_spill_round2": "155/155 (bmg_g21 + bmg_g31, Float64=0)",
+    "qwen4_ops_decode128_0_spill_round2": "139/139 (bmg_g21 + bmg_g31, Float64=0)",
+    "cmake_release_warnings_round2": 0,
+    "test_kernel_manifest_round2": "PASS",
+    "test_engine_parity_matrix_round2": "PASS",
+    "test_kernel_spill_gate_round2": "PASS",
+    "test_qwen4_verify_rows_cpu_round2": "PASS",
+    "audit_static_round1": "PASS (13/13 non-git + add_spdx_headers.py --check)",
+    "cpu_suites_cpp_py_round1": "230/231 parallel + test_muse_batch_cpu 1/1 solo"
+  }
+}
