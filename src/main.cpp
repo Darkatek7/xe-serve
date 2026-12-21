@@ -10466,6 +10466,11 @@ static int run_main(int argc, char** original_argv) {
         throw std::runtime_error("--prefill-chunk must be in 0..8192 (0 = auto); DeepSeek-V4.1 accepts up to " +
                                  std::to_string(xe2::kDsPrefillMaxChunk) + " and GLM-5.3/NemoChonk up to 32768");
     }
+    // deepseek_v41 is single-sequence by design: DeepseekV41Model owns one pos_ and per-layer single-sequence state
+    // (sliding-window KV ring, compressed-KV/index-key tables, compressor accumulators). Multi-user decode
+    // (--max-concurrent > 1) needs per-slot state plus a batched expert-union residency sweep so the 3-tier
+    // VRAM/RAM/NVMe cold-expert reads are amortized across concurrent sequences instead of serialized per request.
+    // Until that lands, fail closed on every batch-affecting flag (batch 1 only).
     if (dsv41_type && (tp_size > 1 || moe_cache.enabled || max_concurrent > 1 || suffix_k > 0 || want_loop || want_dflash || !pp_split_arg.empty())) {
         throw std::runtime_error("deepseek_v41 supports --pp N|auto (not --tp / --pp-split) and --dspark 0..15, batch 1, no --moe-cache-slots / --dflash / --loop");
     }
