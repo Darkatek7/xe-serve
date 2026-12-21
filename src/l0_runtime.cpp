@@ -989,6 +989,38 @@ void L0Runtime::event_host_sync(ze_event_handle_t ev) {
     ze_check(host_wait([ev](uint64_t ns) { return zeEventHostSynchronize(ev, ns); }), "zeEventHostSynchronize");
 }
 
+void L0Runtime::event_host_sync_spin(ze_event_handle_t ev, uint32_t spin_us) {
+    const HostScope prof(HostPhase::Sync);
+    if (!spin_sync_ || spin_us == 0) {
+        ze_check(zeEventHostSynchronize(ev, UINT64_MAX), "zeEventHostSynchronize");
+        return;
+    }
+    using clk = std::chrono::steady_clock;
+    const auto t0 = clk::now();
+    const auto spin_lim = std::chrono::microseconds(spin_us);
+    const auto yield_lim = std::chrono::microseconds(20000);
+    for (;;) {
+        for (int i = 0; i < 32; ++i) {
+            const ze_result_t r = zeEventQueryStatus(ev);
+            if (r != ZE_RESULT_NOT_READY) {
+                ze_check(r, "zeEventQueryStatus");
+                return;
+            }
+#if defined(__x86_64__) || defined(_M_X64)
+            _mm_pause();
+#endif
+        }
+        const auto waited = clk::now() - t0;
+        if (waited >= yield_lim) {
+            ze_check(zeEventHostSynchronize(ev, UINT64_MAX), "zeEventHostSynchronize");
+            return;
+        }
+        if (waited >= spin_lim) {
+            std::this_thread::yield();
+        }
+    }
+}
+
 void L0Runtime::copy_bcs(void* dst, const void* src, size_t bytes, ze_event_handle_t signal,
                          uint32_t wait_count, ze_event_handle_t* waits) {
     if (bytes == 0) throw std::runtime_error("copy_bcs of zero bytes cannot signal its event");
@@ -1010,7 +1042,10 @@ void L0Runtime::d2h_bcs(void* dst_host, const void* src_dev, size_t bytes, ze_ev
 
 void L0Runtime::h2d_bcs2(void* dst_dev, const void* src_host, size_t bytes, ze_event_handle_t signal_or_null,
                          uint32_t wait_count, ze_event_handle_t* waits) {
-    if (bytes == 0) return;
+    if (bytes == 0) {
+        if (signal_or_null != nullptr) throw std::runtime_error("h2d_bcs2 of zero bytes cannot signal its event");
+        return;
+    }
     ze_command_list_handle_t cl = copy_cl2_ ? copy_cl2_ : copy_cl_;
     if (!cl) throw std::runtime_error("h2d_bcs2 without a copy engine (call init_copy_engine first)");
     ze_check(zeCommandListAppendMemoryCopy(cl, dst_dev, src_host, bytes, signal_or_null, wait_count, waits), "h2d_bcs2");
@@ -1018,7 +1053,10 @@ void L0Runtime::h2d_bcs2(void* dst_dev, const void* src_host, size_t bytes, ze_e
 
 void L0Runtime::d2h_bcs2(void* dst_host, const void* src_dev, size_t bytes, ze_event_handle_t signal_or_null,
                          uint32_t wait_count, ze_event_handle_t* waits) {
-    if (bytes == 0) return;
+    if (bytes == 0) {
+        if (signal_or_null != nullptr) throw std::runtime_error("d2h_bcs2 of zero bytes cannot signal its event");
+        return;
+    }
     ze_command_list_handle_t cl = copy_cl2_ ? copy_cl2_ : copy_cl_;
     if (!cl) throw std::runtime_error("d2h_bcs2 without a copy engine (call init_copy_engine first)");
     ze_check(zeCommandListAppendMemoryCopy(cl, dst_host, src_dev, bytes, signal_or_null, wait_count, waits), "d2h_bcs2");
