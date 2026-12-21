@@ -1439,19 +1439,18 @@ static std::string exl3_ensure_pack_file(const SafetensorsStore& st, const std::
 
 static void* upload_exl3_unpacked_bf16(L0Runtime& l0, const SafetensorsStore& st, const Exl3Config& ecfg,
                                        const std::string& prefix, int K, int N, bool fold_had128 = false) {
-    const Exl3TensorMeta* meta = ecfg.find_matrix(prefix);
-    if (!meta) {
-        throw std::runtime_error("Fail-closed: EXL3 aux tensor '" + prefix + "' missing from quantization_config.json");
-    }
     const auto& tv_tr = st.get(prefix + ".trellis");
-    if (tv_tr.dtype != "I16" || tv_tr.shape.size() != 3 ||
-        tv_tr.shape[0] != K / 16 || tv_tr.shape[1] != N / 16 || tv_tr.shape[2] != 8 * meta->bits2) {
+    if (tv_tr.dtype != "I16" || tv_tr.shape.size() != 3) {
+        throw std::runtime_error("Fail-closed EXL3 aux trellis shape/dtype for " + prefix);
+    }
+    const int bits2 = exl3_mtp_shape_bits2(ecfg, prefix, (int)tv_tr.shape[2]);
+    if (tv_tr.shape[0] != K / 16 || tv_tr.shape[1] != N / 16 || tv_tr.shape[2] != 8 * bits2) {
         throw std::runtime_error("Fail-closed EXL3 aux trellis shape/dtype for " + prefix);
     }
     auto suh_h = exl3_read_f16_vec(st, prefix + ".suh", (size_t)K);
     auto svh_h = exl3_read_f16_vec(st, prefix + ".svh", (size_t)N);
     std::vector<uint16_t> w_bf16 = exl3_unpack_matrix_bf16(
-        reinterpret_cast<const uint16_t*>(tv_tr.data), suh_h.data(), svh_h.data(), K, N, meta->bits2);
+        reinterpret_cast<const uint16_t*>(tv_tr.data), suh_h.data(), svh_h.data(), K, N, bits2);
     if (fold_had128) {
         float tmp[128];
         for (int n = 0; n < N; ++n) {
@@ -14727,7 +14726,18 @@ void Qwen4Engine::enqueue_mtp_body(int M, int bucket, bool from_target_h, bool c
                d_emb_in_, h_src, mtp_pre_emb_norm_, mtp_pre_hid_norm_,
                d_mtp_en_, d_mtp_hn_, H, grp, cfg_.rms_norm_eps);
     launch_linear(mtp_fc_emb_, d_mtp_en_, d_mtp_fe_, M);
-    launch_linear(mtp_fc_hid_, d_mtp_hn_, d_hc_state_, 4 * M);
+    const int hid_rows = cfg_.hc_count * M;
+    if (mtp_fc_hid_.is_exl3 && hid_rows > max_batch_) {
+        for (int r0 = 0; r0 < hid_rows; r0 += max_batch_) {
+            const int rc = std::min(max_batch_, hid_rows - r0);
+            launch_linear(mtp_fc_hid_,
+                          static_cast<uint16_t*>(d_mtp_hn_) + (size_t)r0 * mtp_fc_hid_.K,
+                          static_cast<uint16_t*>(d_hc_state_) + (size_t)r0 * mtp_fc_hid_.N,
+                          rc);
+        }
+    } else {
+        launch_linear(mtp_fc_hid_, d_mtp_hn_, d_hc_state_, hid_rows);
+    }
     l0_.launch(k_mtp_add_emb_, (uint32_t)((H + 255) / 256), (uint32_t)M, 1, 256, 1, 1,
                d_hc_state_, d_mtp_fe_, H);
 
@@ -14910,7 +14920,18 @@ void Qwen4Engine::enqueue_mtp_slots_body(const MtpSlotRequest* reqs, int num_slo
                d_emb_in_, h_src, mtp_pre_emb_norm_, mtp_pre_hid_norm_,
                d_mtp_en_, d_mtp_hn_, H, grp, cfg_.rms_norm_eps);
     launch_linear(mtp_fc_emb_, d_mtp_en_, d_mtp_fe_, M_tot, nullptr, exact_m1);
-    launch_linear(mtp_fc_hid_, d_mtp_hn_, d_hc_state_, 4 * M_tot, nullptr, /*exact_m1=*/true);
+    const int hid_rows_tot = cfg_.hc_count * M_tot;
+    if (mtp_fc_hid_.is_exl3 && hid_rows_tot > max_batch_) {
+        for (int r0 = 0; r0 < hid_rows_tot; r0 += max_batch_) {
+            const int rc = std::min(max_batch_, hid_rows_tot - r0);
+            launch_linear(mtp_fc_hid_,
+                          static_cast<uint16_t*>(d_mtp_hn_) + (size_t)r0 * mtp_fc_hid_.K,
+                          static_cast<uint16_t*>(d_hc_state_) + (size_t)r0 * mtp_fc_hid_.N,
+                          rc, nullptr, /*exact_m1=*/true);
+        }
+    } else {
+        launch_linear(mtp_fc_hid_, d_mtp_hn_, d_hc_state_, hid_rows_tot, nullptr, /*exact_m1=*/true);
+    }
     l0_.launch(k_mtp_add_emb_, (uint32_t)((H + 255) / 256), (uint32_t)M_tot, 1, 256, 1, 1,
                d_hc_state_, d_mtp_fe_, H);
 

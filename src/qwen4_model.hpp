@@ -2233,9 +2233,7 @@ public:
     int last_unique_experts_layers() const { return ranks_.empty() ? 0 : ranks_[0]->last_unique_experts_layers(); }
     void forward_slots_batch(const int* slot_ids, const int* tok_ids, const int* positions, int M,
                              int* out_next_tokens, bool compute_topk = true, bool verify = false);
-    bool has_tree_verify() const { return false; }
-    void set_tree_verify(bool) {}
-    void promote_tree_fork(int, int, int) {}
+    bool has_tree_verify() const { return false; } void set_tree_verify(bool) {} void promote_tree_fork(int, int, int) {}
     void forward_batch(const int* tok_ids, const int* positions, int M,
                        int* out_next_tokens, bool compute_lm_head = true,
                        float* dump_last_logits = nullptr, bool is_verify = false,
@@ -2411,10 +2409,8 @@ public:
         if (layer_start == 0 && layer_stop == cfg_.num_layers) { forward_batch(tok_ids, positions, M, out_next_tokens, compute_lm_head, dump_last_logits, false, compute_topk); return; }
         throw std::runtime_error("Fail-closed: prefill_chunk_layer_slice is not supported with --pp");
     }
-    void abort_prefill_layer_slice() noexcept {}
-    bool can_layer_major_prefill() const { return false; }
-    void set_next_prefill_hint(const int*, int, int, int) {}
-    int forward_prefill_layer_major(const int*, int, int, int, int*, bool, float*, bool = false,
+    void abort_prefill_layer_slice() noexcept {} bool can_layer_major_prefill() const { return false; }
+    void set_next_prefill_hint(const int*, int, int, int) {} int forward_prefill_layer_major(const int*, int, int, int, int*, bool, float*, bool = false,
                                     const std::function<bool()>& = nullptr, bool = false) { return 0; }
     // Final-stage MTP runs on ranks_.back(); verify/commit span all stages. DFlash/SoloSpec require 1 engine.
     void commit_verify(const int* tok_ids, int pos0, int n_commit, bool defer = false, int verify_row = 0);
@@ -2425,8 +2421,7 @@ public:
     void mtp_forward_slots(const Qwen4Engine::MtpSlotRequest*, int, bool, int*, bool = true) { throw std::runtime_error("Fail-closed: batched MTP is not supported with --pp"); }
     void read_topk_logits(int M, int K, float* out_vals, int* out_idxs) { ranks_.back()->read_topk_logits(M, K, out_vals, out_idxs); }
     int read_mtp_logits(float* dst, int rows = 1) { if (!cfg_.has_mtp) throw std::runtime_error("Fail-closed: MTP is not loaded on this --pp group"); return ranks_.back()->read_mtp_logits(dst, rows); }
-    void read_all_logits(float* dst, int rows) { ranks_.back()->read_all_logits(dst, rows); }
-    void read_logits_row(int row, float* dst) { ranks_.back()->read_logits_row(row, dst); }
+    void read_all_logits(float* dst, int rows) { ranks_.back()->read_all_logits(dst, rows); } void read_logits_row(int row, float* dst) { ranks_.back()->read_logits_row(row, dst); }
 };
 } // namespace xe2
 #include "qwen4_ep_group.hpp"
