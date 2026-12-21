@@ -920,7 +920,8 @@ void LlamaDenseEngine::alloc_scratch_and_kv() {
     d_ci32_dummy_ = l0_.alloc_device(64, 64);
 
     if (cfg_.is_exl3) {
-        d_exl3_a_f16_    = l0_.alloc_device(M * max_k * sizeof(uint16_t), 64);
+        exl3_a_f16_bytes_ = M * max_k * sizeof(uint16_t);
+        d_exl3_a_f16_     = l0_.alloc_device(exl3_a_f16_bytes_, 64);
         d_exl3_part_out_ = l0_.alloc_device(M * max_part_n * sizeof(uint16_t), 64);
         d_exl3_sx_       = l0_.alloc_device((max_k / 128) * M * sizeof(float), 64);
         d_exl3_xhat_     = l0_.alloc_device(M * sizeof(float), 64);
@@ -1001,6 +1002,20 @@ void LlamaDenseEngine::launch_exl3_linear(const LlamaPackedLinear& lin, void* x,
             }
         }
 
+        // Single-pass M=17..32 dense EXL3 decode (128-GRF, 0 B spill, bit-exact M-invariant vs M=1).
+        if (use_dec && M > 16 && M <= 32) {
+            void* dst_m32 = multi_part ? d_exl3_part_out_ : out;
+            if (exl3_pair_dec_launch(l0_, exl3_sk_, part, nullptr, x, d_exl3_a_f16_, exl3_a_f16_bytes_,
+                                     dst_m32, nullptr, M, apply_h128)) {
+                prev_prep_valid = false;
+                prev_used_i8 = false;
+                if (multi_part) {
+                    l0_.d2d_2d(out, (size_t)lin.N * 2, (size_t)part.col_offset * 2,
+                               d_exl3_part_out_, (size_t)part.N * 2, (size_t)part.N * 2, (size_t)M);
+                }
+                continue;
+            }
+        }
         // L2-hot exact M-invariant decode slices for C=17..32: keeps part.w_pack hot in 24 MiB L2
         // across consecutive 16-row slices while preserving strict ndiff=0 greedy parity vs C=1!
         if (use_dec && M > 16) {
@@ -1137,14 +1152,24 @@ void LlamaDenseEngine::launch_lm_head(void* norm_in, void* logits_out, int lm_M)
         const auto& part = lm_head_exl3_.exl3_parts[0].base;
         const int slot = exl3_bits2_index(part.bits2);
         const int apply_h128 = 1;
-        for (int r0 = 0; r0 < lm_M; r0 += 16) {
-            const int rm = std::min(16, lm_M - r0);
+        const int chunk = exl3_lmhead_chunk_m(exl3_sk_, part.bits2, lm_M, part.K, exl3_a_f16_bytes_);
+        for (int r0 = 0; r0 < lm_M; r0 += chunk) {
+            const int rm = std::min(chunk, lm_M - r0);
             void* xr = static_cast<uint16_t*>(norm_in) + (size_t)r0 * (size_t)part.K;
             void* yr = static_cast<float*>(logits_out) + (size_t)r0 * (size_t)part.N;
-            l0_.launch(k_exl3_in_f16_, (uint32_t)(part.K / 128), (uint32_t)rm, 1u, 16u, 1u, 1u,
-                       xr, part.suh, d_exl3_a_f16_, rm, part.K);
-            l0_.launch(k_exl3_lmhead_dec_[(size_t)slot], (uint32_t)((part.N + 127) / 128), 1u, 1u, 512u, 1u, 1u,
-                       d_exl3_a_f16_, part.w_pack, part.svh, yr, rm, part.N, part.K, apply_h128);
+            if (exl3_lmhead_dec_ha_launch(l0_, exl3_sk_, part.bits2, xr, part.suh, part.w_pack, part.svh,
+                                          d_exl3_a_f16_, exl3_a_f16_bytes_, yr, rm, part.N, part.K, apply_h128)) {
+                continue;
+            }
+            for (int s0 = 0; s0 < rm; s0 += 16) {
+                const int sm = std::min(16, rm - s0);
+                void* xsr = static_cast<uint16_t*>(xr) + (size_t)s0 * (size_t)part.K;
+                void* ysr = static_cast<float*>(yr) + (size_t)s0 * (size_t)part.N;
+                l0_.launch(k_exl3_in_f16_, (uint32_t)(part.K / 128), (uint32_t)sm, 1u, 16u, 1u, 1u,
+                           xsr, part.suh, d_exl3_a_f16_, sm, part.K);
+                l0_.launch(k_exl3_lmhead_dec_[(size_t)slot], (uint32_t)((part.N + 127) / 128), 1u, 1u, 512u, 1u, 1u,
+                           d_exl3_a_f16_, part.w_pack, part.svh, ysr, sm, part.N, part.K, apply_h128);
+            }
         }
         return;
     }
