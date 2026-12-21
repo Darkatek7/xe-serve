@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
 
 namespace xe2::core {
 
@@ -141,12 +142,14 @@ template <class SamplerT, class ParamsT, class QIdsRows, class QProbsRows>
 inline XeSpecVerifyResult xe_verify_dist_or_point_topk(SamplerT& sampler, const float* tk_v, const int* tk_i,
                                                        int stride_k, const int* drafts,
                                                        const QIdsRows& q_ids, const QProbsRows& q_probs,
-                                                       int k, const ParamsT& sp, bool use_dist) {
+                                                       int k, const ParamsT& sp, bool use_dist,
+                                                       const uint8_t* point_mask = nullptr) {
     XeSpecVerifyResult r;
     for (int i = 0; i < k; ++i) {
         int repl = 0;
         const size_t roff = static_cast<size_t>(i) * static_cast<size_t>(stride_k);
-        const bool ok = (use_dist && !q_ids[static_cast<size_t>(i)].empty())
+        const bool force_point = (point_mask != nullptr && point_mask[i] != 0);
+        const bool ok = (use_dist && !force_point && !q_ids[static_cast<size_t>(i)].empty())
             ? sampler.verify_draft_token_dist_topk(tk_v + roff, tk_i + roff, stride_k, drafts[i],
                                                    q_ids[static_cast<size_t>(i)].data(),
                                                    q_probs[static_cast<size_t>(i)].data(),
@@ -171,12 +174,14 @@ template <class SamplerT, class ParamsT, class QIdsRows, class QProbsRows>
 inline XeSpecVerifyResult xe_verify_dist_or_point_full(SamplerT& sampler, const float* logits, int vocab_size,
                                                        const int* drafts,
                                                        const QIdsRows& q_ids, const QProbsRows& q_probs,
-                                                       int k, const ParamsT& sp, bool use_dist) {
+                                                       int k, const ParamsT& sp, bool use_dist,
+                                                       const uint8_t* point_mask = nullptr) {
     XeSpecVerifyResult r;
     for (int i = 0; i < k; ++i) {
         int repl = 0;
         const float* row = logits + static_cast<size_t>(i) * static_cast<size_t>(vocab_size);
-        const bool ok = (use_dist && !q_ids[static_cast<size_t>(i)].empty())
+        const bool force_point = (point_mask != nullptr && point_mask[i] != 0);
+        const bool ok = (use_dist && !force_point && !q_ids[static_cast<size_t>(i)].empty())
             ? sampler.verify_draft_token_dist(row, vocab_size, drafts[i],
                                               q_ids[static_cast<size_t>(i)].data(),
                                               q_probs[static_cast<size_t>(i)].data(),

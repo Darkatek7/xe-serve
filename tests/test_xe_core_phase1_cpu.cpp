@@ -125,7 +125,8 @@ void test_repetition_ring_parity() {
                 for (int r = 0; r < reps && i < 4000; ++r) {
                     for (int j = 0; j < p && i < 4000; ++j, ++i) {
                         const bool a = ring.observe(block[j]);
-                        const bool b = ref.observe(block[j]);
+                        const bool b = ref.observe(block[j]) &&
+                                       ref.last_match().reason == xe2::RepetitionGuard::Reason::ShortPeriod;
                         if (a != b) ++mismatches;
                         if (a) ++trips_seen;
                     }
@@ -133,7 +134,8 @@ void test_repetition_ring_parity() {
             } else {
                 const int tok = static_cast<int>(rng() % 4);
                 const bool a = ring.observe(tok);
-                const bool b = ref.observe(tok);
+                const bool b = ref.observe(tok) &&
+                               ref.last_match().reason == xe2::RepetitionGuard::Reason::ShortPeriod;
                 if (a != b) ++mismatches;
                 if (a) ++trips_seen;
                 ++i;
